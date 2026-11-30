@@ -214,6 +214,7 @@ powershell -ExecutionPolicy Bypass -File "C:\Games\vexport\scripts\play-d3d12.ps
 | Option | Does |
 |---|---|
 | `-NoFrameGen` | No frame generation: only the frames the game renders. Try this if the mouse feels slow to respond. |
+| `-Output 1080` | Make a 1920x1080 picture instead of 2560x1440. **Use this on a 1080p screen**: otherwise the game makes a 1440p picture and then shrinks it to fit. Also `1440` (the default) and `2160`. New, and not yet tried in the game: if the picture or menus look wrong, leave it out. |
 | `-Resolution 1440` | Always render at 1440 lines (or `1080`) instead of letting the game pick between 1080 and 1440: sharper, slower. |
 | `-Lowest 720` | The lowest height the game may drop to (1080 by default): smoother on slower cards, blurrier. |
 | `-SeriesS` | The lighter Series S profile: 720p rendered, DLSS takes it to 1080p. For slower PCs. |

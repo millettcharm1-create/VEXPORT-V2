@@ -29,6 +29,10 @@
 # -Aspect        the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9, shown
 #                centred with black bars (-PresentScale fit, the default with -Aspect) or stretched (stretch).
 # -Resolution    the older path: the game renders at this height and the title's own upscaler does the rest
+# -Output        the size of the picture the game makes: 1080 (1920x1080), 1440 (2560x1440, the default) or 2160
+#                (3840x2160). Pick your screen's: on a 1080p screen the 1440p picture was made and then shrunk into
+#                the window. -Resolution and -Lowest then count against this height (1080 by default: the full 1080
+#                lines at -Output 1080). Series X only. 1080 is new (2026-11-30) and not yet tried in the game.
 # -Lowest        the lowest height of the title's own dynamic resolution (1080 by default on Series X): it renders
 #                between this and 1440 lines. Same save, RTX 4060 Ti (2026-11-29): 57.0 and 59.6 ms a frame (median,
 #                two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080 there.
@@ -56,6 +60,7 @@ param(
     [switch]$Quality,
     [ValidateSet('', '2160', '1440', '1080', '720', '540', '480')][string]$Resolution = '',
     [ValidateSet('', '1440', '1080', '720', '540', '480')][string]$Lowest = '',
+    [ValidateSet('', '1080', '1440', '2160')][string]$Output = '',
     [ValidateSet('', 'quality', 'balanced', 'performance', 'ultra')][string]$Dlss = '',
     [ValidateSet(0, 2, 3, 4, 5, 6)][int]$FrameGen = 0,
     [switch]$NoFrameGen,
@@ -126,6 +131,26 @@ foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing
 }
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
+# -Output: the picture's size (the loader's VEXPORT_OUTPUT), and the render scale counted against its height. Given
+# through -More, which play-nvidia.ps1 applies after its own settings and after vexport-settings.txt.
+if ($Output) {
+    if ($SeriesS) {
+        Write-Host "-Output is for the Series X profile; -SeriesS makes its own 1080p picture. -Output left out."
+    } else {
+        $outSize = @{ '1080' = '1920x1080'; '1440' = '2560x1440'; '2160' = '3840x2160' }[$Output]
+        $outLines = [int]$Output
+        $held = if ($Resolution) { $Resolution } else { $Lowest }
+        if ($held -and [int]$held -gt $outLines) { throw "-Output $Output is ${outLines} lines: rendering $held lines is above it." }
+        $more = @{} + $More
+        $more.VEXPORT_OUTPUT = $outSize
+        $invariant = [Globalization.CultureInfo]::InvariantCulture
+        if ($held) {
+            $scale = ([int]$held / $outLines).ToString('0.####', $invariant)
+            if ($Resolution) { $more.VEXPORT_RENDER_SCALE = $scale } else { $more.VEXPORT_RENDER_SCALE_MIN = $scale }
+        }
+        $launch.More = $more
+    }
+}
 if ($Adapter) { $launch.Adapter = $Adapter }
 if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path $PcGlyphs).Path }
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch
