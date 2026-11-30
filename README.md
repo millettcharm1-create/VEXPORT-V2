@@ -227,6 +227,7 @@ powershell -ExecutionPolicy Bypass -File "C:\Games\vexport\scripts\play-d3d12.ps
 | `-NoPrecompile` | Start at once without preparing shaders first. Expect stutter while they are made in the game. |
 | `-Rebuild` | Build the runtime again (after an update, or after adding the NVIDIA files). |
 | `-Data "E:\VexportData"` | Keep caches and saves in another folder (see [step 11](#11-where-vexport-keeps-its-files)). |
+| `-SkipFileCheck` | Start without first checking the game folder against the package's file list. |
 | `-DryRun` | Print the settings this start would use, and stop. Nothing is built or started. |
 
 ## 10. Settings you can change without rebuilding
@@ -282,6 +283,19 @@ quote the game.
 
 Rust or the C++ build tools are missing, or PowerShell was opened before they were installed. Redo
 [step 2](#2-install-the-tools), then open a **new** PowerShell window.
+
+### "Your game folder does not match the 1.0.2.1 package"
+
+Before starting, the start script compares your game folder with the package's file list
+(`game\xbox-1.0.2.1.json`: names and sizes). It lists every file that is missing or has the wrong size. If a
+**DLL** is among them, it stops: the game would crash later without it. For example, without
+`amd_fidelityfx_upscaler_xbox.dll` it crashes about a minute in, when it loads that DLL. Copy the **whole** game
+folder again from your own copy, then start again. `-SkipFileCheck` starts without the check.
+
+### A warning about RAM at the start
+
+The script warns when the PC has less than 24 GB of RAM. The game itself uses 12 GB and more, and with 16 GB Windows
+runs out while the world loads, which can crash it. Close every other program before playing.
 
 ### "missing: …\game_scarlett_master.exe"
 

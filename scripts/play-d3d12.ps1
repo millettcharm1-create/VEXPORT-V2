@@ -45,6 +45,8 @@
 # -WarmAll       before the start, every pipeline the title has ever created (not only those earlier runs drew
 #                with) is made: long the first time, and it can fill NVIDIA's shader cache (see play-nvidia.ps1)
 # -Log           the runtime's log goes to a file under %LOCALAPPDATA%\Vexport\logs
+# -SkipFileCheck start without checking the game folder against game\xbox-1.0.2.1.json first (by default a
+#                missing or wrong-sized DLL of the package stops the start, with its name)
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
 # -PcGlyphs      a folder of your own pictures for the keyboard-and-mouse button prompts instead of the built-in key
 #                caps (docs/prompt_glyphs.md; both prompt movies are built before the start when missing)
@@ -77,6 +79,7 @@ param(
     [switch]$RayTracing,
     [switch]$Capture,
     [switch]$NoPrecompile,
+    [switch]$SkipFileCheck,
     [switch]$WarmAll,
     [switch]$InPlaceHeap,
     [switch]$Log,
@@ -90,6 +93,40 @@ $runtime = Join-Path $repo "d3d12"
 $exe = Join-Path $runtime "target\diag\vexport.exe"
 $title = Join-Path $Game "game_scarlett_master.exe"
 if (-not (Test-Path $title)) { throw "missing: $title" }
+# Vexport (2026-12-01): the copy is checked against the package's file list (game\xbox-1.0.2.1.json, names and
+# sizes only, no hashing) before anything starts. A tester's copy without amd_fidelityfx_upscaler_xbox.dll crashed
+# 84 s in (session play-1201-003800): the title loads that DLL itself when it upscales through FidelityFX, was told
+# it does not exist, and later wrote through the null it got (0xc0000005, write 0x0). A missing or wrong-sized DLL
+# stops the start here with its name; other such files are named and the start goes on. -SkipFileCheck leaves it out.
+if (-not $SkipFileCheck) {
+    $manifestPath = Join-Path $repo "game\xbox-1.0.2.1.json"
+    if (Test-Path $manifestPath) {
+        $listed = (Get-Content $manifestPath -Raw | ConvertFrom-Json).files
+        $absent = @(); $short = @()
+        foreach ($entry in $listed.PSObject.Properties) {
+            $path = Join-Path $Game $entry.Name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $absent += $entry.Name }
+            elseif ((Get-Item -LiteralPath $path).Length -ne [int64]$entry.Value.size) { $short += $entry.Name }
+        }
+        if ($absent.Count -or $short.Count) {
+            Write-Host "Your game folder does not match the 1.0.2.1 package ($Game):" -ForegroundColor Yellow
+            foreach ($n in $absent) { Write-Host "  missing:        $n" -ForegroundColor Yellow }
+            foreach ($n in $short) { Write-Host "  different size: $n" -ForegroundColor Yellow }
+        }
+        $deadly = @(@($absent) + @($short) | Where-Object { $_ -match '\.dll$' })
+        if ($deadly.Count) {
+            Write-Host "The game cannot run without those DLLs (it crashes when it loads one: 0xc0000005, a write to 0x0)." -ForegroundColor Red
+            Write-Host "Copy the complete game folder again, then start again. (-SkipFileCheck starts anyway.)" -ForegroundColor Red
+            return
+        }
+    }
+}
+# Vexport (2026-12-01): the same tester's PC had 16 GB of RAM, 30 MB of it free before the crash.
+$ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+if ($ramGB -lt 24) {
+    Write-Host "This PC has $ramGB GB of RAM. The game uses 12 GB and more: with less than 32 GB expect heavy stutter and" -ForegroundColor Yellow
+    Write-Host "crashes when the world loads. Close every other program first (browsers, Discord, launchers)." -ForegroundColor Yellow
+}
 if (-not $DryRun -and ($Rebuild -or -not (Test-Path $exe))) {
     & (Join-Path $runtime "scripts\build-nvidia.ps1")
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
