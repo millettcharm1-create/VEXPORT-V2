@@ -100,6 +100,16 @@ pub(crate) const OUTPUT_ENV: &str = "VEXPORT_OUTPUT";
 /// 2160p, all 60 Hz): its last row, 3840x2160. The code that builds the mode list copies the rows, and the two
 /// checks for a 4K output look 3840x2160 up in that list.
 const OUTPUT_ROW: usize = 0x615c100;
+/// The rows before [`OUTPUT_ROW`], 16 bytes apart (width, height, refresh, 1): 720p, 936p, 1080p, 1440p, as read
+/// from the 1.0.2.1 executable (2026-12-01).
+const LOWER_ROWS: [(u32, u32); 4] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440)];
+/// Their patches' names, in the same order.
+const LOWER_ROW_NAMES: [&str; 4] = [
+    "output: the 1280x720 mode row, larger than the output",
+    "output: the 1664x936 mode row, larger than the output",
+    "output: the 1920x1080 mode row, larger than the output",
+    "output: the 2560x1440 mode row, larger than the output",
+];
 /// `mov ecx, 0x4000000`: the bytes reserved for the scanout buffers off Series S (Series S takes another
 /// immediate, by the `cmovne` after it).
 const SCANOUT_RESERVATION: usize = 0x247ad4a;
@@ -123,12 +133,17 @@ fn scanout_pool_bytes(width: u32, height: u32) -> u32 {
 
 /// The patches for an output of `width` x `height` in place of 3840x2160: the mode row, the scanout
 /// reservation that fits it, and the Settings viewport pointed at the mode row (it reads a pair of its own
-/// otherwise). All three or none ([`apply_all`]).
+/// otherwise). All or none ([`apply_all`]).
+///
+/// An output smaller than a lower row also gives that row its size: the title takes the largest row of the table
+/// as its output. With only the last row at 1920x1080 the 2560x1440 row was the largest: the title asked for a
+/// 2560x1440 window and made its scanout buffers that size in the reservation for 1920x1080, and its allocator
+/// stopped it a second after the start (0x80000003, five runs of 2026-11-30, play-1130-142921 to -151331).
 fn output_patches(width: u32, height: u32) -> Vec<OwnedPatch> {
     let pair = |w: u32, h: u32| [w.to_le_bytes(), h.to_le_bytes()].concat();
     let reservation = |bytes: u32| [&[0xB9][..], &bytes.to_le_bytes()].concat();
     let viewport = (OUTPUT_ROW as i64 - (SETTINGS_VIEWPORT as i64 + 8)) as i32;
-    vec![
+    let mut patches = vec![
         OwnedPatch {
             what: "output: the 3840x2160 mode row",
             rva: OUTPUT_ROW,
@@ -147,7 +162,18 @@ fn output_patches(width: u32, height: u32) -> Vec<OwnedPatch> {
             expect: vec![0xC5, 0xFB, 0x10, 0x0D, 0x10, 0xF0, 0x13, 0x05],
             new: [&[0xC5, 0xFB, 0x10, 0x0D][..], &viewport.to_le_bytes()].concat(),
         },
-    ]
+    ];
+    for (i, &(w, h)) in LOWER_ROWS.iter().enumerate() {
+        if w > width || h > height {
+            patches.push(OwnedPatch {
+                what: LOWER_ROW_NAMES[i],
+                rva: OUTPUT_ROW - 16 * (LOWER_ROWS.len() - i),
+                expect: pair(w, h),
+                new: pair(width, height),
+            });
+        }
+    }
+    patches
 }
 
 /// A patch whose bytes are computed at load time.
@@ -471,6 +497,30 @@ mod tests {
         assert_eq!(scanout_pool_bytes(5040, 2160), 0x560_0000);
         assert_eq!(scanout_pool_bytes(7680, 2160), 0x800_0000);
         assert_eq!(scanout_pool_bytes(3440, 1440), 0x2A0_0000);
+    }
+
+    /// No row of the table is larger than the output: the title takes the largest row as its output.
+    #[test]
+    fn rows_larger_than_the_output_take_its_size() {
+        let rows = |w, h| -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+            output_patches(w, h)
+                .into_iter()
+                .filter(|p| p.what.contains("larger than the output"))
+                .map(|p| (p.rva, p.expect, p.new))
+                .collect()
+        };
+        let pair = |w: u32, h: u32| [w.to_le_bytes(), h.to_le_bytes()].concat();
+        // 1440p and wider: the last row alone, as before.
+        assert!(rows(2560, 1440).is_empty());
+        assert!(rows(5040, 2160).is_empty());
+        // 1080p: the 1440p row, just before the last.
+        assert_eq!(rows(1920, 1080), [(OUTPUT_ROW - 16, pair(2560, 1440), pair(1920, 1080))]);
+        // 720p: every row above it.
+        let low = rows(1280, 720);
+        assert_eq!(low.len(), 3);
+        assert_eq!(low[0], (OUTPUT_ROW - 48, pair(1664, 936), pair(1280, 720)));
+        // A narrower 1440 (3440x1440 is wider): rows of other shapes only where one side is larger.
+        assert_eq!(rows(2400, 1440), [(OUTPUT_ROW - 16, pair(2560, 1440), pair(2400, 1440))]);
     }
 
     #[test]
