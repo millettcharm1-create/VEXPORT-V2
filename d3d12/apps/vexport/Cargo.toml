@@ -1,0 +1,42 @@
+[package]
+name = "vexport"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vexport-core.workspace = true
+vexport-pe.workspace = true
+vexport-loader.workspace = true
+vexport-hle.workspace = true
+vexport-gpu.workspace = true
+vexport-lua.workspace = true
+vexport-menu.workspace = true
+vexport-shader = { workspace = true, features = ["host"] }
+vexport-game.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+
+[features]
+# NVIDIA DLSS for the title's upscale (VEXPORT_UPSCALE=dlss); needs VEXPORT_DLSS_SDK.
+dlss = ["vexport-gpu/dlss"]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "vexport-core/diagnostics",
+    "vexport-hle/diagnostics",
+    "vexport-loader/diagnostics",
+    "vexport-shader/diagnostics",
+]
+
+# mimalloc as the process allocator (off by default: the system allocator).
+mimalloc = ["vexport-hle/mimalloc"]
+
+[lints]
+workspace = true

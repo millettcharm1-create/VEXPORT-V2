@@ -1,0 +1,19 @@
+# Copy to `vexport.toml` (git-ignored) and point it at YOUR files.
+# Every path must be OUTSIDE the repository; the tools refuse otherwise.
+# Environment variables (shown below) take precedence over this file.
+# VEXPORT_CONFIG selects a different config file.
+
+[paths]
+# Your own dump of the title.     env: VEXPORT_GAME_DIR
+game_dir = 'D:\vexport-data\game'
+
+# Derived data. Default: %LOCALAPPDATA%\vexport\cache.   env: VEXPORT_CACHE_DIR
+# cache_dir = 'D:\vexport-data\cache'
+
+# What titles save (persistent local storage), kept apart from the cache.
+# Default: %LOCALAPPDATA%\vexport\data.   env: VEXPORT_DATA_DIR
+# data_dir = 'D:\vexport-data\data'
+
+# Other Xbox Series titles used to test platform-level code.
+# env: VEXPORT_TEST_TITLES (separated by ';')
+test_titles = []
