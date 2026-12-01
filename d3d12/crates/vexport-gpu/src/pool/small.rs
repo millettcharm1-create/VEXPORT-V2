@@ -22,7 +22,9 @@
 //! waits in [`Small::back`] for the pool's next use. A piece used before is
 //! zeroed by the CPU before it is handed out again (a buffer of its own is
 //! zeros, and callers count on that). Empty blocks kept: [`KEPT`], one while
-//! memory is pressured, none when commit is critical ([`super::room`]).
+//! memory is pressured, none when commit is critical ([`super::room`]). What
+//! the blocks hold beyond their buffers, and the size of a block:
+//! [`block_bytes`].
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -43,13 +45,13 @@ pub(crate) const SHARED: usize = 1;
 
 /// The largest buffer placed in a block.
 pub(crate) const MOST: u64 = 4 << 20;
-/// The bytes of a block of small buffers: 16 MiB, not the 64 MiB of the texture pool's blocks. A block goes back
+/// The bytes of a block of small buffers: 8 MiB, not the 64 MiB of the texture pool's blocks. A block goes back
 /// only once none of its pieces is held, and a few long-lived buffers spread over many blocks held them all: in
 /// session play-1130-165459 the shared buffers' blocks took 2,368 to 2,880 MB of the PC's memory while their buffers
 /// held 953 to 1,125 MB (2,571 MB at the world's loading, given back later but not the blocks), with the PC under
 /// memory pressure in 428 of 492 looks. Smaller blocks empty sooner and go back. A buffer is still at most
-/// [`MOST`], a quarter of a block.
-pub(crate) const BLOCK_SMALL: u64 = 16 << 20;
+/// [`MOST`], half a block (see [`block_bytes`] for why 8 MiB, not 16).
+pub(crate) const BLOCK_SMALL: u64 = 8 << 20;
 /// Empty blocks of each kind kept while there is room.
 pub(crate) const KEPT: usize = 2;
 /// Where buffers lie in a block: whole 64 KiB, as a buffer of its own takes.
@@ -63,6 +65,47 @@ const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
 /// 70; private memory and commit no different (2026-11-28, RTX 4060 Ti).
 pub(crate) fn on() -> bool {
     crate::toggled!("VEXPORT_SMALL_BUFFER_POOL")
+}
+
+/// The bytes of a block of small buffers: [`BLOCK_SMALL`], or
+/// `VEXPORT_SMALL_BUFFER_BLOCK_MB` (whole MiB from 8, a buffer being at most
+/// half a block, to 64), read once.
+///
+/// What the blocks hold beyond their buffers: a gameplay log on a 32 GB PC with
+/// 250-600 MB free and the title page-faulting 6,000 to 16,000 times a frame
+/// read "4032 MB of shared buffers (3062 MB held)", about 1 GB of the PC's
+/// memory in blocks that no buffer held; an earlier session 3,632 MB of blocks
+/// for 1,975 MB held. Empty blocks are not it (those past [`KEPT`] go at once,
+/// [`Pool::reclaim`]), nor pieces resting in the pool (they come back free).
+/// It is pieces between pieces: a block goes back only once all its buffers
+/// have, and buffers that outlive a load hold the blocks it filled; and pieces
+/// of buffers gone that wait for the submissions that may read them
+/// ([`retired`]). The memory line tells these apart (`let_go`, `memory`).
+///
+/// Where a buffer goes does not change it. Over synthetic runs (buffers of 64
+/// KiB to 4 MiB, a quarter of them long-lived; steady, or a load of which half
+/// then goes, 2026-11-30) the fullest block first left 4-8 points more of the
+/// blocks unused than the first with room (14-16 % steady, 46-52 % after the
+/// load), and size classes, large buffers from the top, or sparing blocks
+/// little used changed it by a point or two. Smaller blocks do: 8 MiB ones left
+/// 7-45 % less unused after the load over five size mixes
+/// (`tests::smaller_blocks_go_back_sooner_after_a_load` keeps one), for twice
+/// the blocks made (one more `CreateHeap`, `MakeResident` and wait for each 8
+/// MB the pool grows); but with most bytes in buffers of 1 to 4 MiB, as much or
+/// more unused while nothing goes (two 3 MiB buffers in a block leave 2 MiB).
+/// Measured on the title (2026-12-01, the same save, nobody at the controls): with 16 MiB blocks the shared
+/// buffers' blocks held 3,792 MB for 2,198 MB of buffers, 1,577 MB free between them (session play-1130-215652);
+/// with 8 MiB, 2,096 MB for 1,556 MB, 530 MB between them, and 8 blocks let go in one line's time
+/// (play-1130-220331): about 1 GB less of the PC's memory, the world's median 25.1 to 28.6 fps and the page faults
+/// a frame halved, with nothing waiting for the card in either. So 8 MiB is the default; `=16` for before.
+fn block_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| block_bytes_of(std::env::var("VEXPORT_SMALL_BUFFER_BLOCK_MB").ok().as_deref()))
+}
+
+/// [`block_bytes`] for a value of `VEXPORT_SMALL_BUFFER_BLOCK_MB`.
+fn block_bytes_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(BLOCK_SMALL, |mb| mb.clamp(2 * (MOST >> 20), 64) << 20)
 }
 
 /// The bytes a buffer of `size` takes in a block, if it is placed in one.
@@ -80,17 +123,28 @@ pub(crate) struct Small {
     back: Mutex<Vec<Piece>>,
     /// Bytes of the pieces buffers hold now.
     held: AtomicU64,
+    /// Bytes of the pieces whose buffers went and that wait for the
+    /// submissions that may read them ([`retired`]): neither held nor free.
+    waiting: AtomicU64,
 }
 
 impl Small {
     const fn new(kind: usize) -> Small {
-        Small { kind, pool: Mutex::new(Pool::with_block(KEPT, BLOCK_SMALL)), back: Mutex::new(Vec::new()), held: AtomicU64::new(0) }
+        Small {
+            kind,
+            pool: Mutex::new(Pool::with_block(KEPT, BLOCK_SMALL)),
+            back: Mutex::new(Vec::new()),
+            held: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+        }
     }
 
     /// The pool, with the pieces that came back free again.
     fn pool(&self) -> std::sync::MutexGuard<'_, Pool<ID3D12Heap>> {
         let back = std::mem::take(&mut *self.back.lock().unwrap_or_else(|e| e.into_inner()));
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        // (The same for the whole run: set before its first block.)
+        pool.block = block_bytes();
         for piece in back {
             pool.give_at(piece, 0);
         }
@@ -113,10 +167,20 @@ impl Drop for Back {
     }
 }
 
+/// A [`Back`] counted in its pool's [`Small::waiting`] until it is dropped.
+struct Waiting(Back);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.small.waiting.fetch_sub(self.0.piece.len, Ordering::Relaxed);
+    }
+}
+
 /// What a buffer's token does when the buffer goes: its piece waits for the
 /// submissions that may still read it ([`crate::host::retire`]).
 fn retired(small: &'static Small, piece: Piece) {
-    crate::host::retire(Back { small, piece });
+    small.waiting.fetch_add(piece.len, Ordering::Relaxed);
+    crate::host::retire(Waiting(Back { small, piece }));
 }
 
 /// The object a placed buffer holds: when the device releases it, the buffer
@@ -212,7 +276,7 @@ fn block(device: &ID3D12Device, kind: usize) -> Option<ID3D12Heap> {
         return None;
     }
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: BLOCK_SMALL,
+        SizeInBytes: block_bytes(),
         Properties: properties(kind),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
@@ -329,8 +393,24 @@ pub(crate) fn room(tick: u64, limit: usize) {
 /// MiB of their pieces buffers hold.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 4] {
-    let blocks = |s: &'static Small| lock(&s.pool).blocks() as u64 * (BLOCK_SMALL >> 20);
+    let blocks = |s: &'static Small| {
+        let pool = lock(&s.pool);
+        pool.blocks() as u64 * (pool.block >> 20)
+    };
     [blocks(&SMALL[UPLOAD]), blocks(&SMALL[SHARED]), SMALL[UPLOAD].held.load(Ordering::Relaxed) >> 20, SMALL[SHARED].held.load(Ordering::Relaxed) >> 20]
+}
+
+/// For the memory line, of the blocks of `kind`: how many were let go since
+/// the last time asked, and MiB of what no buffer holds in them: pieces of
+/// buffers gone that wait for the submissions that may read them, free between
+/// pieces held, and empty blocks kept ([`block_bytes`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn let_go(kind: usize) -> [u64; 4] {
+    let small = &SMALL[kind];
+    let waiting = small.waiting.load(Ordering::Relaxed) >> 20;
+    let mut pool = lock(&small.pool);
+    let [empty, between] = pool.unused();
+    [std::mem::take(&mut pool.let_go), waiting, between >> 20, empty >> 20]
 }
 
 #[cfg(test)]
@@ -382,6 +462,101 @@ mod tests {
         assert!(MINE.back.lock().unwrap().is_empty());
     }
 
+    /// A piece on its way back is counted as waiting until it is back.
+    #[test]
+    fn pieces_that_wait_for_the_card_are_counted_until_back() {
+        static MINE: Small = Small::new(SHARED);
+        let piece = Piece { block: 0, start: 0, len: 3 << 16 };
+        MINE.waiting.fetch_add(piece.len, Ordering::Relaxed);
+        let waiting = Waiting(Back { small: &MINE, piece });
+        assert_eq!(MINE.waiting.load(Ordering::Relaxed), 3 << 16);
+        assert!(MINE.back.lock().unwrap().is_empty());
+        drop(waiting);
+        assert_eq!(MINE.waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(MINE.back.lock().unwrap().as_slice(), &[piece]);
+    }
+
+    /// MiB of pieces held and of what no piece lies in, means over the second
+    /// half of a synthetic run of small buffers in blocks of `block` bytes
+    /// (no game data): a load of 3 GiB of buffers of 64 KiB to 4 MiB, sizes even
+    /// on a log scale, a quarter of them living some 50,000 steps on average
+    /// and the rest 2,000; buffers come and go about that, then about half of
+    /// it. And the blocks made.
+    fn after_a_load(block: u64) -> [u64; 3] {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        const STEPS: u64 = 200_000;
+        let mut pool: Pool<u32> = Pool::with_block(KEPT, block);
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // (when it goes, its number, the piece)
+        let mut going: BinaryHeap<Reverse<(u64, u64, usize, u64, u64)>> = BinaryHeap::new();
+        let (mut held, mut made, mut n) = (0u64, 0u64, 0u64);
+        let mut take = |pool: &mut Pool<u32>, going: &mut BinaryHeap<_>, held: &mut u64, now: u64| {
+            let (r, u) = (next(), next());
+            let base = (64u64 << 10) << (r % 6);
+            let len = piece_len(base + (r >> 8) % base).unwrap();
+            let piece = pool.take(len, ALIGN, 0, || { made += 1; Some(0) }).unwrap().0;
+            *held += piece.len;
+            let mean = if (r >> 50) % 4 == 0 { 50_000.0 } else { 2_000.0 };
+            let life = -mean * (((u >> 11) as f64 + 1.0) / (1u64 << 53) as f64).ln();
+            n += 1;
+            going.push(Reverse((now + life as u64, n, piece.block, piece.start, piece.len)));
+        };
+        while held < 3 << 30 {
+            take(&mut pool, &mut going, &mut held, 0);
+        }
+        let (mut blocks, mut pieces, mut looks) = (0u64, 0u64, 0u64);
+        for step in 1..STEPS {
+            while let Some(&Reverse((at, _, block, start, len))) = going.peek()
+                && at <= step
+            {
+                going.pop();
+                held -= len;
+                pool.give_at(Piece { block, start, len }, 0);
+            }
+            if held < if step < STEPS / 3 { 3 << 30 } else { 3 << 29 } {
+                take(&mut pool, &mut going, &mut held, step);
+            }
+            pool.rested(0);
+            if step >= STEPS / 2 {
+                blocks += pool.blocks() as u64 * block;
+                pieces += held;
+                looks += 1;
+            }
+        }
+        [pieces / looks >> 20, (blocks - pieces) / looks >> 20, made]
+    }
+
+    /// Over a synthetic load that half goes ([`after_a_load`]), blocks of 8
+    /// MiB hold markedly less beyond their buffers than blocks of 16 MiB, for
+    /// about twice the blocks made.
+    #[test]
+    fn smaller_blocks_go_back_sooner_after_a_load() {
+        let [held16, unused16, made16] = after_a_load(16 << 20);
+        let [held8, unused8, made8] = after_a_load(8 << 20);
+        eprintln!("after a load: 16 MiB blocks {unused16} MiB unused of {held16} held, {made16} made; 8 MiB {unused8} of {held8}, {made8}");
+        assert_eq!(held16, held8, "the same buffers");
+        assert!(unused8 * 10 < unused16 * 8, "{unused8} MiB unused against {unused16}");
+        assert!(made8 <= 3 * made16);
+    }
+
+    /// The size of a block of small buffers: 8 MiB, or whole MiB asked for
+    /// from twice the largest buffer to 64.
+    #[test]
+    fn the_block_size_is_asked_for_in_mib_within_bounds() {
+        assert_eq!(block_bytes_of(None), BLOCK_SMALL);
+        assert_eq!(block_bytes_of(Some("x")), BLOCK_SMALL);
+        assert_eq!(block_bytes_of(Some(" 8")), 8 << 20);
+        assert_eq!(block_bytes_of(Some("32")), 32 << 20);
+        assert_eq!(block_bytes_of(Some("1")), 2 * MOST);
+        assert_eq!(block_bytes_of(Some("1000")), 64 << 20);
+    }
     /// On the card: an upload and a shared buffer placed in blocks start as
     /// zeros, the card copies from one into the other, and a piece that
     /// came back is placed again (zeros again) and copied into as well.

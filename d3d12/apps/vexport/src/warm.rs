@@ -13,8 +13,9 @@ use anyhow::{Context, Result};
 use vexport_hle::known_pipelines as known;
 
 /// Pipelines a process makes before another takes its place: the compiler's
-/// and the translations' memory goes with it.
-const AT_ONCE: usize = 40;
+/// and the translations' memory goes with it. 120 since 2026-12-01 (40 before): every start now makes all the
+/// pipelines known, and each new process reads the translations again first.
+const AT_ONCE: usize = 120;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
@@ -60,7 +61,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    // Every thread the processor has (two thirds before 2026-12-01): the game is not running while this does, and
+    // making them is the compiler's work alone (2,000 in 37 s on 10 processes of a 16-thread Ryzen 7 9800X3D, the
+    // processor 96 % busy).
+    let jobs = jobs.unwrap_or(cores).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),

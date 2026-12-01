@@ -487,6 +487,12 @@ enum Job {
 /// voidopcode/vilocity c04fdd7 (GPL-3.0), which measures the same from its title's present to its own.
 static PRESENT_WAIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// [`PRESENT_WAIT`]'s sum and count, read without taking them.
+#[cfg(feature = "diagnostics")]
+pub(super) fn present_waited() -> [u64; 2] {
+    [PRESENT_WAIT[0].load(Relaxed), PRESENT_WAIT[2].load(Relaxed)]
+}
+
 // SAFETY: D3D12 objects are free-threaded; a job is touched by whoever put it
 // in the line and then, once it is taken out, by our thread alone (the flights
 // it becomes are handed to other threads the same way).

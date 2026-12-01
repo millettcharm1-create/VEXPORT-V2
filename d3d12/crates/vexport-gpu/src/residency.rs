@@ -224,6 +224,13 @@ pub(crate) fn refresh() {
     }
 }
 
+/// The PC's free physical memory now, in bytes (asked of Windows; for a line now and then,
+/// not for every frame).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn free_physical() -> Option<u64> {
+    memory_status().map(|status| status.ullAvailPhys)
+}
+
 pub(crate) fn headroom() -> Option<u64> {
     let bytes = HEADROOM.load(Ordering::Relaxed);
     (bytes != u64::MAX).then_some(bytes)
@@ -296,5 +303,104 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+}
+
+/// The PC's memory left to everything else when the title's working set is kept ([`keep_resident`]).
+const KEEP_LEFT_FOR_OTHERS: u64 = 8 * GIB;
+/// The most and the least of the PC's memory asked for.
+const KEEP_MOST: u64 = 24 * GIB;
+const KEEP_LEAST: u64 = 4 * GIB;
+
+/// The working-set minimum [`keep_resident`] asks for on a PC with `total` bytes of memory, with
+/// `VEXPORT_KEEP_RESIDENT_MB` given as `setting`: in MB, `0` or not given none; `auto`, all but 8 GB of the PC's
+/// memory, between 4 and 24 GB.
+fn keep_floor(total: u64, setting: Option<&str>) -> Option<u64> {
+    let floor = match setting.map(str::trim) {
+        None | Some("") | Some("0") => return None,
+        Some(v) => match v.parse::<u64>() {
+            Ok(mb) => (mb * MIB).min(total.saturating_sub(4 * GIB)),
+            Err(_) => total.saturating_sub(KEEP_LEFT_FOR_OTHERS).clamp(KEEP_LEAST, KEEP_MOST),
+        },
+    };
+    (floor >= KEEP_LEAST && floor < total).then_some(floor)
+}
+
+/// Asks Windows to keep this process's memory in the PC's memory before other programs' (`VEXPORT_KEEP_RESIDENT_MB`,
+/// off unless given: `auto` or a number of MB): a working-set minimum, soft (`QUOTA_LIMITS_HARDWS_MIN_DISABLE`), of all but 8 GB of the PC's
+/// memory. When the PC runs short, Windows takes pages first from processes above their minimum: other programs
+/// (a browser, a chat program) and the standby list, before the title's.
+///
+/// Asked for on 2026-12-01: driving into a new part of the map (session play-1130-232126, a 32 GB PC, a browser
+/// holding 3.7 GB and a chat program 1 GB), the process's committed memory grew by 3.5 GB in 20 s (the title's own
+/// streaming, textures, host copies of new title memory), the PC's free memory fell from 2.3 GB to 0.4 GB, page
+/// faults went to 19 times their median and frames to 940 ms, nearly all of it the title's own frame waiting for
+/// its pages to come back from disk. A soft minimum takes nothing from anyone while there is room, and is let go
+/// by Windows when the PC truly runs out: it only says whose pages go first.
+///
+/// Off by default since the first drive with it (session play-1130-233239, the floor at 23,700 MB of 31,891): the
+/// device was lost 2.5 minutes in ("device removed", 0x887A0007) with the PC at 556 MB free, the first loss in
+/// nine sessions of the same build without it. Not proven to be the cause; the likely way is that the pages the
+/// graphics driver needs for the card's share of the PC's memory had nowhere to come from once the title's could
+/// not go. A smaller floor (a number of MB) may be safe; not measured.
+pub(crate) fn keep_resident() {
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let Some(status) = memory_status() else {
+            return;
+        };
+        let total = status.ullTotalPhys;
+        let setting = std::env::var("VEXPORT_KEEP_RESIDENT_MB").ok();
+        let Some(floor) = keep_floor(total, setting.as_deref()) else {
+            tracing::info!("the title's memory is kept in the PC's memory like any program's (VEXPORT_KEEP_RESIDENT_MB unset or 0)");
+            return;
+        };
+        // SAFETY: the current process's pseudo-handle; sizes within the PC's memory.
+        let ok = unsafe {
+            SetProcessWorkingSetSizeEx(
+                GetCurrentProcess(),
+                floor as usize,
+                total as usize,
+                QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+            )
+        } != 0;
+        if ok {
+            tracing::info!(
+                floor_mb = floor >> 20,
+                total_mb = total >> 20,
+                "the title's memory goes out to disk after other programs' when the PC runs short: a soft working-set minimum (VEXPORT_KEEP_RESIDENT_MB, 0: off)"
+            );
+        } else {
+            tracing::warn!(
+                floor_mb = floor >> 20,
+                error = std::io::Error::last_os_error().to_string(),
+                "the working-set minimum was refused: the title's memory goes out to disk like any program's (VEXPORT_KEEP_RESIDENT_MB)"
+            );
+        }
+    });
+}
+
+#[cfg(test)]
+mod keep_tests {
+    use super::{GIB, MIB, keep_floor};
+
+    /// Off unless given; `auto`: all but 8 GB of the PC's memory, between 4 and 24 GB; a number of MB as asked,
+    /// below the PC's.
+    #[test]
+    fn the_floor_leaves_the_rest_of_the_pc_to_other_programs() {
+        assert_eq!(keep_floor(32 * GIB, None), None);
+        assert_eq!(keep_floor(32 * GIB, Some("auto")), Some(24 * GIB));
+        assert_eq!(keep_floor(16 * GIB, Some("auto")), Some(8 * GIB));
+        assert_eq!(keep_floor(64 * GIB, Some("auto")), Some(24 * GIB));
+        assert_eq!(keep_floor(8 * GIB, Some("auto")), Some(4 * GIB));
+        assert_eq!(keep_floor(32 * GIB, Some("0")), None);
+        assert_eq!(keep_floor(32 * GIB, Some("12000")), Some(12000 * MIB));
+        assert_eq!(keep_floor(32 * GIB, Some("99999")), Some(28 * GIB));
+        assert_eq!(keep_floor(32 * GIB, Some("x")), Some(24 * GIB));
+        assert_eq!(keep_floor(4 * GIB, Some("auto")), None);
     }
 }

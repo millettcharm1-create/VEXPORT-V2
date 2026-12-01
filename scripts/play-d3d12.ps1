@@ -42,8 +42,10 @@
 # -NoPrecompile  start at once: by default every shader is translated and the pipelines earlier runs drew with are
 #                made before the title starts (minutes the first time, seconds after)
 # -InPlaceHeap   the card reads the game's 174 MB graphics heap where it lies instead of a copy (see play-nvidia.ps1)
-# -WarmAll       before the start, every pipeline the title has ever created (not only those earlier runs drew
-#                with) is made: long the first time, and it can fill NVIDIA's shader cache (see play-nvidia.ps1)
+# -WarmAll       (the default since 2026-12-01) before the start, every pipeline the title has ever created is made,
+#                those earlier runs drew with first: about 25 minutes the first time, only new ones after
+# -WarmUsed      only the pipelines earlier runs drew with: a faster first start, compiling in the game after
+# -WarmOnly      only precompile, then stop without starting the game
 # -Log           the runtime's log goes to a file under %LOCALAPPDATA%\Vexport\logs
 # -SkipFileCheck start without checking the game folder against game\xbox-1.0.2.1.json first (by default a
 #                missing or wrong-sized DLL of the package stops the start, with its name)
@@ -81,6 +83,8 @@ param(
     [switch]$NoPrecompile,
     [switch]$SkipFileCheck,
     [switch]$WarmAll,
+    [switch]$WarmUsed,
+    [switch]$WarmOnly,
     [switch]$InPlaceHeap,
     [switch]$Log,
     [switch]$DryRun,
@@ -163,7 +167,7 @@ if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
-foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'WarmAll', 'InPlaceHeap', 'Log', 'DryRun', 'FsrFrameGen') {
+foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'WarmAll', 'WarmUsed', 'WarmOnly', 'InPlaceHeap', 'Log', 'DryRun', 'FsrFrameGen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
 if ($Resolution) { $launch.Resolution = $Resolution }

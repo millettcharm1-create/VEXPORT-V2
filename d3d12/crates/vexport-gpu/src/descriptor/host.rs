@@ -3610,6 +3610,60 @@ impl HostHeap {
         Some(view)
     }
 
+    /// [`crate::shadow::slot_move`]: title slot `index`, whose buffer view is
+    /// brought up to date in `copy` ([`buffer_copy`]) and whose views move to
+    /// a larger window's copy now, is made again from the record it was made
+    /// from: on that copy ([`larger_for`]). Only a slot that shows `copy` (or
+    /// a copy between it and the larger one); made where the card does not
+    /// see it and copied whole, so that a view not made there after all
+    /// ([`moves_cleanly`]) is not put and the slot shows what it showed.
+    /// What it showed is let go as a slot lets go ([`HostHeap::keep`]: after
+    /// the bury lag). Whether it was moved.
+    pub(crate) fn move_to_larger(&self, index: u32, copy: &crate::shadow::Shadow) -> bool {
+        use windows::core::Interface;
+        if self.sampler || index >= self.count || staged(false, 0).is_none() {
+            return false;
+        }
+        if self.twin(index).is_some() && staged(false, 1).is_none() {
+            return false;
+        }
+        let Some((to, _)) = copy.moved_to() else { return false };
+        let held = self.made.lock(index);
+        let key = self.made.get(index).unwrap_or(0);
+        let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
+            return false;
+        };
+        if view_elements(&view).is_none() {
+            return false;
+        }
+        let Some(shown) = self.kept_in(index) else { return false };
+        // The copies it may show to be moved: `copy` and those its views
+        // moved to on the way to `to`.
+        let moving = std::iter::once(copy)
+            .chain(copy.forwards().map(|s| &**s))
+            .take_while(|s| !std::ptr::eq(*s, &*to))
+            .any(|s| s.buffer.as_raw() == shown.as_raw());
+        if !moving {
+            return false;
+        }
+        let kept = make_twinned(&view, self.at(index), self.twin(index));
+        let bias = take_twin_bias();
+        let Some(Some(made)) = kept else { return false };
+        if made.as_raw() == shown.as_raw() {
+            return false;
+        }
+        self.put(index);
+        self.twin_made(index, twinned(&view));
+        if bias != 0 {
+            // (As `mirror` writes it.)
+            self.write_stride(index, with_twin_bias(view_stride_word(&view), bias));
+        }
+        self.keep(index, Some(made));
+        drop(held);
+        crate::shadow::slot_moved(true);
+        true
+    }
+
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
@@ -4173,21 +4227,171 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
+/// [`crate::shadow::slot_move`]: the larger window's copy a buffer view of
+/// `[start, start + bytes)` (of `kind`: stride, raw, format) is made on in
+/// the stead of `shadow`, the copy its buffer's memory was found in, where
+/// views of that copy move now: if the view is made the same way there
+/// ([`moves_cleanly`]). `None`: it is made on `shadow`.
+fn larger_for(
+    shadow: &crate::shadow::Shadow,
+    start: u64,
+    bytes: u64,
+    (stride, _, format): (u32, bool, u32),
+) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    if !shadow.moving() {
+        return None;
+    }
+    let (to, below) = shadow.moved_to()?;
+    let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
+    moves_cleanly(below, (start, bytes), shadow.span(), stride, element).then_some(to)
+}
+
+/// Whether a buffer view of `[start, start + bytes)` with elements of
+/// `stride` bytes (structured; 0: not) or `element` bytes (typed; 0: not),
+/// made on the copy of title memory `(from, len)`, is made the same way on
+/// a copy that begins `below` bytes lower ([`larger_for`]): it lies in the
+/// first copy, and every offset grows by a multiple of 256 and of its
+/// elements. Then whether it is on its elements ([`off_elements`], so whether
+/// it gets a copy of its own bytes, [`view_home`]), whether it is made raw
+/// ([`raw_window`]: on 16 bytes), what its raw twin begins early by
+/// ([`twin_window`]), and whether a constant buffer view of it would be on
+/// 256 bytes are all as they were; and it shows the same bytes. Windows
+/// begin on 64 KiB lines, so only a view whose elements are no divisor of
+/// the distance (12 bytes, a structure of 24 or 456) stays where it was.
+fn moves_cleanly(below: u64, (start, bytes): (u64, u64), (from, len): (u64, u64), stride: u32, element: u64) -> bool {
+    let inside = start >= from && start.checked_add(bytes).is_some_and(|end| end <= from.saturating_add(len));
+    let whole = |unit: u64| unit == 0 || below.is_multiple_of(unit);
+    inside && whole(256) && whole(u64::from(stride)) && whole(element)
+}
+
+#[cfg(test)]
+mod slot_move_tests {
+    use super::{moves_cleanly, off_elements, raw_window};
+
+    const K: u64 = 1 << 10;
+    const M: u64 = 1 << 20;
+
+    /// A view moves only if it lies in the copy it is made on, and the
+    /// larger copy begins below it by a multiple of 256 and of its elements;
+    /// where both begin together every view that lies in it moves.
+    #[test]
+    fn a_view_moves_where_it_is_made_the_same_way() {
+        let copy = (4 * M, M);
+        let inside = (4 * M + 0x1230, 0x400);
+        for (stride, element) in [(0, 0), (0, 4), (0, 12), (12, 0), (24, 0), (456, 0), (16, 16)] {
+            assert!(moves_cleanly(0, inside, copy, stride, element));
+        }
+        assert!(moves_cleanly(M, inside, copy, 0, 4));
+        assert!(moves_cleanly(M, inside, copy, 16, 0));
+        assert!(moves_cleanly(64 * K, inside, copy, 0, 16));
+        // 1 MiB is no multiple of 12, of 24 or of 456.
+        assert!(!moves_cleanly(M, inside, copy, 0, 12));
+        assert!(!moves_cleanly(M, inside, copy, 24, 0));
+        assert!(!moves_cleanly(M, inside, copy, 456, 0));
+        assert!(moves_cleanly(3 * M, inside, copy, 0, 12));
+        // Not on 256 bytes (no window begins so; a constant buffer view would
+        // not be on 256 any more).
+        assert!(!moves_cleanly(128, inside, copy, 0, 0));
+        // Reaching past the copy, or beginning before it: stays.
+        assert!(!moves_cleanly(0, (5 * M - 0x10, 0x20), copy, 0, 4));
+        assert!(!moves_cleanly(0, (4 * M - 0x10, 0x20), copy, 0, 4));
+        assert!(moves_cleanly(0, (5 * M - 0x20, 0x20), copy, 0, 4));
+        assert!(!moves_cleanly(0, (u64::MAX - 4, 0x20), copy, 0, 4));
+    }
+
+    /// Whatever moves is made as it was: on its elements or not (so a copy
+    /// of its own bytes or not), raw or not, with the same dwords, its raw
+    /// twin beginning early by as many bytes.
+    #[test]
+    fn a_view_that_moves_is_made_as_it_was() {
+        let copy = (8 * M, 2 * M);
+        let mut checked = 0;
+        // (Typed of 4, 12 and 2 bytes, raw, structured of 4, 12, 56 and 456.)
+        let kinds = [
+            (0, false, 4),
+            (0, false, 12),
+            (0, false, 2),
+            (0, true, 4),
+            (4, false, 0),
+            (12, false, 0),
+            (56, false, 0),
+            (456, false, 0),
+        ];
+        for below in [0, 64 * K, 256 * K, M, 3 * M, 12 * M] {
+            for (stride, raw, element) in kinds {
+                for at in (0..600u64).map(|n| n * 4 + n % 3) {
+                    let (start, bytes) = (copy.0 + 0x3000 + at, 0x180);
+                    if !moves_cleanly(below, (start, bytes), copy, stride, element) {
+                        continue;
+                    }
+                    checked += 1;
+                    let (old, new) = (start - copy.0, start - copy.0 + below);
+                    for twins in [false, true] {
+                        assert_eq!(
+                            off_elements(old, stride, raw, element, twins),
+                            off_elements(new, stride, raw, element, twins),
+                            "{below:#x} {stride} {element} {at}"
+                        );
+                    }
+                    let count = (bytes / u64::from(stride.max(1))) as u32;
+                    let (a, b) = (raw_window(old, 0, count, stride), raw_window(new, 0, count, stride));
+                    assert_eq!(a.map(|w| w.1), b.map(|w| w.1));
+                    assert_eq!(a.map(|w| w.0 + below / 4), b.map(|w| w.0));
+                    // A raw twin begins on the 16 bytes at or before the view.
+                    assert_eq!(old % 16, new % 16);
+                    if element > 0 {
+                        assert_eq!(old % element, new % element);
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000);
+    }
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    // Made again if the copy found went from the table meanwhile and the
+    // memory's names stand for another now (`crate::shadow::still_found`:
+    // a slot must show the copy the pass that brings it up to date finds).
+    for _ in 0..3 {
+        let epoch = crate::shadow::table_epoch();
+        let found = crate::shadow::find(address, len)?;
+        let kept = buffer_srv_on(found.clone(), address, desc, at, twin);
+        if crate::shadow::still_found(epoch, &found, address, len) {
+            return kept;
+        }
+    }
+    buffer_srv_on(crate::shadow::find(address, len)?, address, desc, at, twin)
+}
+
+/// [`buffer_srv`] on `found`, the copy [`crate::shadow::find`] gave for the
+/// view's buffer at `address`.
+fn buffer_srv_on(
+    found: std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
-    let mut offset = shadow.offset(address);
+    let mut shadow = found;
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let bytes = u64::from(own.NumElements) * unit;
+    let moved = larger_for(&shadow, start, bytes, kind);
+    if let Some(to) = &moved {
+        shadow = to.clone();
+    }
+    let mut offset = shadow.offset(address);
+    let home = view_home(shadow.clone(), start, bytes, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -4269,6 +4473,9 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
+    if moved.as_ref().is_some_and(|to| std::sync::Arc::ptr_eq(to, &shadow)) {
+        crate::shadow::slot_moved(false);
+    }
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -4280,11 +4487,39 @@ fn buffer_srv(
 fn buffer_uav(
     address: u64,
     len: u64,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    // Made again as [`buffer_srv`] is.
+    for _ in 0..3 {
+        let epoch = crate::shadow::table_epoch();
+        let found = crate::shadow::find(address, len)?;
+        let kept = buffer_uav_on(found.clone(), address, desc, at, twin);
+        if crate::shadow::still_found(epoch, &found, address, len) {
+            return kept;
+        }
+    }
+    buffer_uav_on(crate::shadow::find(address, len)?, address, desc, at, twin)
+}
+
+/// Whether shaders may write `buffer` (not upload memory).
+pub(crate) fn shaders_write(buffer: &ID3D12Resource) -> bool {
+    // SAFETY: a live buffer.
+    let flags = unsafe { buffer.GetDesc() }.Flags;
+    flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+}
+
+/// [`buffer_uav`] on `found`, the copy [`crate::shadow::find`] gave for the
+/// view's buffer at `address`.
+fn buffer_uav_on(
+    found: std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let mut shadow = found;
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -4300,16 +4535,21 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let bytes = u64::from(own.NumElements) * unit;
+    // (Not to a copy shaders may not write where they may write this one.)
+    let moved = larger_for(&shadow, start, bytes, kind)
+        .filter(|to| shaders_write(&to.buffer) || !shaders_write(&shadow.buffer));
+    if let Some(to) = &moved {
+        shadow = to.clone();
+    }
+    let home = view_home(shadow.clone(), start, bytes, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
-    // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+    if !shaders_write(&shadow.buffer) {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
@@ -4389,6 +4629,9 @@ fn buffer_uav(
         } else {
             null_buffer_view(twin);
         }
+    }
+    if moved.as_ref().is_some_and(|to| std::sync::Arc::ptr_eq(to, &shadow)) {
+        crate::shadow::slot_moved(false);
     }
     Some(Some(shadow.buffer.clone()))
 }
@@ -4588,6 +4831,60 @@ fn constant_twinned(
     true
 }
 
+/// [`make_twinned`] of a constant buffer view of `size` bytes at `address`,
+/// whose memory [`crate::shadow::find`] found in `found`: on it, or on the
+/// larger window's copy its views move to ([`crate::shadow::slot_move`]),
+/// where it lies in `found` and stays on 256 bytes ([`moves_cleanly`]).
+fn constant_view(
+    found: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    size: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    let device = &host()?.device;
+    let moved = found
+        .moving()
+        .then(|| found.moved_to())
+        .flatten()
+        .filter(|(_, below)| moves_cleanly(*below, (address, u64::from(size)), found.span(), 0, 0))
+        .map(|(to, _)| to);
+    let shadow = moved.as_ref().unwrap_or(found);
+    let gpu = shadow.gpu(address);
+    if crate::port_cbv::on() {
+        // Renderer port 5: shaders read constant buffers as raw bytes
+        // through the twin; a constant buffer view there would be read
+        // raw, with no end on AMD.
+        let made = constant_twinned(&shadow.buffer, gpu, size, at, twin);
+        if made && moved.is_some() {
+            crate::shadow::slot_moved(false);
+        }
+        return made.then(|| Some(shadow.buffer.clone()));
+    }
+    if gpu % 256 != 0 {
+        once!(
+            address = format_args!("{address:#x}"),
+            "constant buffer not 256-byte aligned on the host"
+        );
+        return None;
+    }
+    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        BufferLocation: gpu,
+        SizeInBytes: constant_bytes(size),
+    };
+    // SAFETY: slots of our heap; the range lies in the host copy.
+    unsafe {
+        device.CreateConstantBufferView(Some(&desc), at);
+        if let Some(twin) = twin {
+            device.CreateConstantBufferView(Some(&desc), twin);
+        }
+    }
+    if moved.is_some() {
+        crate::shadow::slot_moved(false);
+    }
+    Some(Some(shadow.buffer.clone()))
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -4608,33 +4905,16 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let shadow = crate::shadow::find(address, u64::from(size))?;
-            let gpu = shadow.gpu(address);
-            if crate::port_cbv::on() {
-                // Renderer port 5: shaders read constant buffers as raw bytes
-                // through the twin; a constant buffer view there would be read
-                // raw, with no end on AMD.
-                return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
-            }
-            if gpu % 256 != 0 {
-                once!(
-                    address = format_args!("{address:#x}"),
-                    "constant buffer not 256-byte aligned on the host"
-                );
-                return None;
-            }
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                BufferLocation: gpu,
-                SizeInBytes: constant_bytes(size),
-            };
-            // SAFETY: slots of our heap; the range lies in the host copy.
-            unsafe {
-                device.CreateConstantBufferView(Some(&desc), at);
-                if let Some(twin) = twin {
-                    device.CreateConstantBufferView(Some(&desc), twin);
+            // Made again as [`buffer_srv`] is.
+            for _ in 0..3 {
+                let epoch = crate::shadow::table_epoch();
+                let found = crate::shadow::find(address, u64::from(size))?;
+                let kept = constant_view(&found, address, size, at, twin);
+                if crate::shadow::still_found(epoch, &found, address, u64::from(size)) {
+                    return kept;
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            constant_view(&crate::shadow::find(address, u64::from(size))?, address, size, at, twin)
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;

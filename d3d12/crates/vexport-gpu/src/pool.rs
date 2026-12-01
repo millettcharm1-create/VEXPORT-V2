@@ -139,45 +139,66 @@ impl Ripe {
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
-/// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+/// The free ranges of a block: start and length, never two that touch; and
+/// their bytes and the longest of them, so that a block a piece cannot fit in
+/// is passed over without looking at its ranges.
+struct Ranges {
+    at: BTreeMap<u64, u64>,
+    bytes: u64,
+    longest: u64,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges { at: BTreeMap::from([(0, size)]), bytes: size, longest: size }
+    }
+
+    /// Whether `len` bytes may fit (they do when `len` and every range are
+    /// multiples of the alignment asked for, as small buffers' are).
+    fn may_fit(&self, len: u64) -> bool {
+        self.longest >= len
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        if !self.may_fit(len) {
+            return None;
+        }
+        let (start, size, at) = self.at.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
-        self.0.remove(&start);
+        self.at.remove(&start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.at.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.at.insert(at + len, start + size - at - len);
+        }
+        self.bytes -= len;
+        if size == self.longest {
+            self.longest = self.at.values().copied().max().unwrap_or(0);
         }
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        self.bytes += len;
+        if let Some((&before, &size)) = self.at.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.at.remove(&before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.at.remove(&(start + len)) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.at.insert(start, len);
+        self.longest = self.longest.max(len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.at.get(&0) == Some(&size)
     }
 }
 
@@ -213,6 +234,9 @@ struct Pool<B> {
     retry_growth_at: u64,
     /// The bytes of each of its blocks: [`BLOCK`], or the small buffers' own (`small::BLOCK_SMALL`).
     block: u64,
+    /// Blocks let go since last asked (`small::let_go`).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    let_go: u64,
 }
 
 impl<B: Clone> Pool<B> {
@@ -222,7 +246,7 @@ impl<B: Clone> Pool<B> {
 
     /// A pool whose blocks are `block` bytes.
     const fn with_block(most: usize, block: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, block }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, block, let_go: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -355,6 +379,7 @@ impl<B: Clone> Pool<B> {
                     spare += 1;
                     if spare > most {
                         *block = None;
+                        self.let_go += 1;
                     }
                 }
             }
@@ -363,6 +388,15 @@ impl<B: Clone> Pool<B> {
 
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
+    }
+
+    /// Bytes of its blocks that no piece lies in: those of empty blocks, and
+    /// those free in blocks a piece lies in.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn unused(&self) -> [u64; 2] {
+        self.blocks.iter().flatten().fold([0, 0], |[empty, between], b| {
+            if b.free.whole(self.block) { [empty + b.free.bytes, between] } else { [empty, between + b.free.bytes] }
+        })
     }
 }
 
@@ -677,6 +711,67 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    /// A block's free bytes and longest free range stay those of its ranges
+    /// whatever is taken and given back, and a piece longer than the longest
+    /// range is refused without a look at them.
+    #[test]
+    fn free_bytes_and_longest_range_follow_the_ranges() {
+        const SIZE: u64 = 256 * 65536;
+        let mut r = Ranges::new(SIZE);
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..5000 {
+            if next() % 3 != 0 || taken.is_empty() {
+                let len = 65536 * (1 + next() % 24);
+                let fits = r.at.values().any(|&size| size >= len);
+                assert_eq!(r.may_fit(len), fits);
+                match r.take(len, 65536) {
+                    Some(at) => taken.push((at, len)),
+                    None => assert!(!fits),
+                }
+            } else {
+                let (at, len) = taken.swap_remove((next() % taken.len() as u64) as usize);
+                r.give(at, len);
+            }
+            assert_eq!(r.bytes, r.at.values().sum::<u64>());
+            assert_eq!(r.longest, r.at.values().copied().max().unwrap_or(0));
+            assert_eq!(r.bytes + taken.iter().map(|t| t.1).sum::<u64>(), SIZE);
+        }
+    }
+
+    /// What no piece lies in is told apart: whole empty blocks, and free
+    /// bytes between pieces; an empty block let go past those kept is
+    /// counted once.
+    #[test]
+    fn unused_bytes_and_blocks_let_go_are_counted() {
+        const B: u64 = 16 * 65536;
+        let mut pool: Pool<u32> = Pool::with_block(1, B);
+        let make = || Some(0);
+        // Block 0 full but for 4 x 64 KiB: 5 more go in a block 1.
+        let first: Vec<Piece> = (0..12).map(|_| pool.take(65536, 65536, 0, make).unwrap().0).collect();
+        let a = pool.take(5 * 65536, 65536, 0, make).unwrap().0;
+        assert_eq!((a.block, pool.blocks()), (1, 2));
+        assert_eq!(pool.unused(), [0, 4 * 65536 + 11 * 65536]);
+        // The first block empties: kept (one is), then the second empties
+        // too, past the one kept: let go.
+        for p in first {
+            pool.give_at(p, 0);
+        }
+        pool.rested(0);
+        assert_eq!(pool.unused(), [B, 11 * 65536]);
+        assert_eq!(pool.let_go, 0);
+        pool.give_at(a, 0);
+        pool.reclaim(0, 1, true);
+        assert_eq!((pool.blocks(), pool.unused()), (1, [B, 0]));
+        assert_eq!(std::mem::take(&mut pool.let_go), 1);
     }
 
     #[test]

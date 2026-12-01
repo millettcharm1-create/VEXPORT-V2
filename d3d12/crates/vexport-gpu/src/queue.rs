@@ -472,6 +472,14 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// The title's presents' wait from its call to ours so far, as the line of presents counts it
+/// (microseconds summed, presents): read without taking it, for the slow frames' recorder
+/// (`crate::host`'s `spikes`). Both go back to 0 with the frame-rate line.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn present_waited() -> [u64; 2] {
+    behind::present_waited()
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {

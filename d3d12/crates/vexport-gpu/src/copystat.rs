@@ -811,10 +811,14 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         let [uploads, shared, uploads_held, shared_held] = crate::pool::small::memory();
+        let [up_let_go, up_waiting, up_between, up_empty] = crate::pool::small::let_go(crate::pool::small::UPLOAD);
+        let [sh_let_go, sh_waiting, sh_between, sh_empty] = crate::pool::small::let_go(crate::pool::small::SHARED);
         tracing::info!(
             "memory in blocks (VEXPORT_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
              small buffers (VEXPORT_SMALL_BUFFER_POOL): {uploads} MB of upload buffers ({uploads_held} MB held), {shared} MB of shared \
-             buffers ({shared_held} MB held)"
+             buffers ({shared_held} MB held); blocks of small buffers let go since the last line: {up_let_go} of upload, {sh_let_go} of \
+             shared buffers; not held in them (VEXPORT_SMALL_BUFFER_BLOCK_MB): {up_waiting} and {sh_waiting} MB of buffers gone that \
+             wait for the card, {up_between} and {sh_between} MB free between buffers, {up_empty} and {sh_empty} MB of empty blocks kept"
         );
     }
     // Textures the card had no room for are asked for again instead of
@@ -983,16 +987,49 @@ fn log_memory() {
         "what changed in title memory, since the last line: {by_regions_only} checks answered by the regions of 2 MiB \n         alone, {walked} that walked the regions written since (VEXPORT_REGION_SUMMARY=0: every note walked)"
     );
     let [inside, same_start] = crate::shadow::window_nesting();
+    let share = crate::shadow::window_sharing();
+    let moves = crate::shadow::slot_moves();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); {:.0} MB of them in \
          windows that lie wholly inside a larger one, {:.0} MB of those beginning where it begins \
-         (they could share its buffer); host lists never reset since they were made: {}",
+         (they could share its buffer); host lists never reset since they were made: {}; \
+         shared (VEXPORT_WINDOW_SHARE, 0: each window its own copy): {} names stand for a larger \
+         window's copy now, {:.0} MB their own copies would hold; since the start {} asks took a larger \
+         window's copy ({:.0} MB) and {} windows held by nothing went for a larger one at once \
+         ({:.0} MB); made inside a larger one since the start: {:.0} MB by views, {:.0} MB by \
+         draws, {:.0} MB without a length; inside a larger one now: {:.0} MB shown by slots, \
+         {:.0} MB held by lists, {:.0} MB asked for without a length, {:.0} MB held by nothing; \
+         slots moved to a larger window's copy (VEXPORT_WINDOW_SLOT_MOVE=1; off by default) since the start: \
+         {} windows began to move ({:.0} MB), {} slots moved by the heap pass, {} views made on the \
+         larger copy (those included), {} windows let go once no slot showed them ({:.0} MB), {} \
+         moving now ({:.0} MB)",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         mb(inside),
         mb(same_start),
         lists[3],
+        share[0],
+        mb(share[1]),
+        share[2],
+        mb(share[3]),
+        share[4],
+        mb(share[5]),
+        mb(share[6]),
+        mb(share[7]),
+        mb(share[8]),
+        mb(share[9]),
+        mb(share[10]),
+        mb(share[11]),
+        mb(share[12]),
+        moves[0],
+        mb(moves[1]),
+        moves[2],
+        moves[3],
+        moves[4],
+        mb(moves[5]),
+        moves[6],
+        mb(moves[7]),
     );
 }
 
@@ -1182,7 +1219,8 @@ pub(crate) fn presented() {
     SUBMITTED_SINCE.store(false, Relaxed);
 }
 
-fn page_faults() -> u64 {
+/// The process's page faults so far (`PageFaultCount`, soft and hard; never reset).
+pub(crate) fn page_faults() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };

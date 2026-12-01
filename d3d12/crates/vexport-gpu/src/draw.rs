@@ -2129,8 +2129,16 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        // A slot that shows a window whose views move to a larger window's
+        // copy is made there (`crate::shadow::slot_move`); the copy found
+        // here brings that one up to date with its own.
+        if shadow.moving() {
+            host.move_to_larger(index, &shadow);
+        }
         #[cfg(feature = "diagnostics")]
-        if host.shows(index, &shadow.buffer) == Some(false) {
+        if host.shows(index, &shadow.buffer) == Some(false)
+            && !shadow.forwards().any(|to| host.shows(index, &to.buffer) == Some(true))
+        {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
@@ -2160,6 +2168,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
+                // (And of the copies a slot of it may have moved to:
+                // `crate::shadow::slot_move`.)
+                // (Each holds all of the copy it moves from.)
+                let (from, to) = (range.1, range.2.min(range.1 + range.0.left(range.1)));
+                unordered.extend(range.0.forwards().map(|copy| (copy.clone(), from, to)));
                 unordered.push(range.clone());
             }
             range
@@ -2198,7 +2211,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             next_unwatched.insert(id, (frame, *from, *to));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        let end = (*to).min(*from + shadow.left(*from));
+        // The copies its slots may have moved to are brought up to date with
+        // it (`crate::shadow::slot_move`; each holds all of the one before).
+        found.extend(shadow.forwards().map(|copy| (copy.clone(), *from, end)));
+        found.push((shadow.clone(), *from, end));
     }
     kept.unwatched = next_unwatched;
     drop(kept);

@@ -1272,6 +1272,8 @@ fn create() -> windows::core::Result<Host> {
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Vexport: whether the GPU has memory of its own, before any copy is placed (`crate::placement`).
         crate::placement::note(&device);
+        // Vexport: the title's pages go out to disk after other programs' (crate residency).
+        crate::residency::keep_resident();
         // Before anything is made with it (`VEXPORT_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -5329,6 +5331,9 @@ pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::beside_line as send_beside_line;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+// The slow frames' recorder (`VEXPORT_SPIKES`).
+#[cfg(feature = "diagnostics")]
+mod spikes;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -12335,8 +12340,159 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// What the fps line reports, summed over the seconds since it was last logged.
+    window: FpsSum,
+    /// The slow frames' recorder (`VEXPORT_SPIKES`).
+    #[cfg(feature = "diagnostics")]
+    spikes: spikes::Spikes,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+}
+
+/// What the fps line (every five seconds) reports, summed over its window: the frames and
+/// seconds, and the raw counters each second takes (microseconds, bytes, counts).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FpsSum {
+    frames: u64,
+    secs: f64,
+    /// [`SUBMISSION_US`]: preparing, on the GPU.
+    submission_us: [u64; 2],
+    /// [`PREPARING`]: copies (microseconds, bytes), textures (microseconds, bytes).
+    preparing: [u64; 4],
+    /// [`COPY_BACK`]: microseconds, bytes.
+    copy_back: [u64; 2],
+    draws: u64,
+    dropped: u64,
+    indirect: u64,
+    /// Passes over the heap's buffer views, and their microseconds.
+    heap_passes: u64,
+    heap_us: u64,
+}
+
+/// The fps line's figures, per frame over an [`FpsSum`]'s window (ms, MB).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FpsLine {
+    fps: f64,
+    ms: f64,
+    cpu: f64,
+    gpu: f64,
+    copy_ms: f64,
+    copy_mb: f64,
+    texture_ms: f64,
+    texture_mb: f64,
+    back_ms: f64,
+    back_mb: f64,
+    draws: f64,
+    dropped: f64,
+    indirect: f64,
+    picked: f64,
+    picked_ms: f64,
+}
+
+impl FpsSum {
+    /// Adds a second's figures.
+    fn add(&mut self, s: &FpsSum) {
+        self.frames += s.frames;
+        self.secs += s.secs;
+        let sum = |a: &mut [u64], b: &[u64]| a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+        sum(&mut self.submission_us, &s.submission_us);
+        sum(&mut self.preparing, &s.preparing);
+        sum(&mut self.copy_back, &s.copy_back);
+        self.draws += s.draws;
+        self.dropped += s.dropped;
+        self.indirect += s.indirect;
+        self.heap_passes += s.heap_passes;
+        self.heap_us += s.heap_us;
+    }
+
+    /// Per frame over all of the window.
+    fn per_frame(&self) -> FpsLine {
+        let frames = self.frames.max(1) as f64;
+        let ms_of = |us: u64| us as f64 / 1e3 / frames;
+        let mb_of = |bytes: u64| bytes as f64 / 1e6 / frames;
+        let count = |n: u64| n as f64 / frames;
+        FpsLine {
+            fps: if self.secs > 0.0 { self.frames as f64 / self.secs } else { 0.0 },
+            ms: self.secs * 1000.0 / frames,
+            cpu: ms_of(self.submission_us[0]),
+            gpu: ms_of(self.submission_us[1]),
+            copy_ms: ms_of(self.preparing[0]),
+            copy_mb: mb_of(self.preparing[1]),
+            texture_ms: ms_of(self.preparing[2]),
+            texture_mb: mb_of(self.preparing[3]),
+            back_ms: ms_of(self.copy_back[0]),
+            back_mb: mb_of(self.copy_back[1]),
+            draws: count(self.draws),
+            dropped: count(self.dropped),
+            indirect: count(self.indirect),
+            picked: count(self.heap_passes),
+            picked_ms: ms_of(self.heap_us),
+        }
+    }
+}
+
+#[cfg(test)]
+mod fps_window_tests {
+    use super::{FpsLine, FpsSum};
+
+    fn second(frames: u64, secs: f64, gpu_us: u64, copies: (u64, u64), draws: u64) -> FpsSum {
+        FpsSum {
+            frames,
+            secs,
+            submission_us: [frames * 4_000, gpu_us],
+            preparing: [copies.0, copies.1, 1_000 * frames, 2_000_000 * frames],
+            copy_back: [500 * frames, 0],
+            draws,
+            dropped: frames,
+            indirect: 2 * frames,
+            heap_passes: 3 * frames,
+            heap_us: 100 * frames,
+        }
+    }
+
+    #[test]
+    fn the_line_covers_every_second_of_its_window() {
+        // Four seconds at 60 fps, then one of 10 frames with a 400 ms GPU wait in it: the line
+        // shows the five seconds, not the last one alone.
+        let mut window = FpsSum::default();
+        for _ in 0..4 {
+            window.add(&second(60, 1.0, 60 * 5_000, (60 * 2_000, 60 * 1_000_000), 60 * 6_000));
+        }
+        window.add(&second(10, 1.0, 10 * 5_000 + 400_000, (10 * 2_000 + 300_000, 10 * 1_000_000 + 50_000_000), 10 * 6_000));
+        let line = window.per_frame();
+        assert_eq!(window.frames, 250);
+        assert!((line.fps - 50.0).abs() < 1e-9);
+        assert!((line.ms - 20.0).abs() < 1e-9);
+        assert!((line.gpu - (250.0 * 5.0 + 400.0) / 250.0).abs() < 1e-9);
+        assert!((line.copy_ms - (250.0 * 2.0 + 300.0) / 250.0).abs() < 1e-9);
+        assert!((line.copy_mb - (250.0 + 50.0) / 250.0).abs() < 1e-9);
+        assert!((line.cpu - 4.0).abs() < 1e-9);
+        assert!((line.texture_ms - 1.0).abs() < 1e-9);
+        assert!((line.texture_mb - 2.0).abs() < 1e-9);
+        assert!((line.back_ms - 0.5).abs() < 1e-9);
+        assert!((line.draws - 6_000.0).abs() < 1e-9);
+        assert!((line.dropped - 1.0).abs() < 1e-9);
+        assert!((line.indirect - 2.0).abs() < 1e-9);
+        assert!((line.picked - 3.0).abs() < 1e-9);
+        assert!((line.picked_ms - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_empty_window_divides_by_nothing() {
+        let line: FpsLine = FpsSum::default().per_frame();
+        assert_eq!(line.fps, 0.0);
+        assert_eq!(line.ms, 0.0);
+        assert_eq!(line.gpu, 0.0);
+    }
+
+    #[test]
+    fn taking_the_window_starts_the_next_afresh() {
+        let mut window = FpsSum::default();
+        window.add(&second(60, 1.0, 0, (0, 0), 0));
+        let taken = std::mem::take(&mut window);
+        assert_eq!(taken.frames, 60);
+        assert_eq!(window, FpsSum::default());
+    }
 }
 
 impl Meter {
@@ -12349,6 +12505,9 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            window: FpsSum::default(),
+            #[cfg(feature = "diagnostics")]
+            spikes: spikes::Spikes::new(),
             caption: None,
         }
     }
@@ -12365,6 +12524,9 @@ impl Meter {
         tracing::debug!(target: "vexport_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        // Before the counters are swapped below ([`spikes::Spikes::swapped`]).
+        #[cfg(feature = "diagnostics")]
+        self.spikes.present();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -12380,23 +12542,25 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
+        // The counters of the fps line still go back to 0 every second (the panel and the other
+        // per-second lines read them so), and what they held is added to the line's window: the
+        // line every five seconds reports all the frames since the one before, not the last second.
+        // (Preparing and waiting for the GPU; copies and textures, microseconds and bytes; copying
+        // back; draws, those dropped and indirect.)
+        self.window.add(&FpsSum {
+            frames: u64::from(self.frames),
+            secs: elapsed.as_secs_f64(),
+            submission_us: [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed)),
+            preparing: [0, 1, 2, 3].map(|i| PREPARING[i].swap(0, Ordering::Relaxed)),
+            copy_back: [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed)),
+            draws: drawn - self.drawn,
+            dropped: crate::draw::take_dropped(),
+            indirect: crate::list::take_indirect(),
+            // Passes over the heap's buffer views for shaders that pick them by index.
+            heap_passes: crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed),
+            heap_us: crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed),
+        });
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
-        let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
-        let indirect = crate::list::take_indirect() as f64 / frames;
-        // Of those two together, by reason (`crate::drops`): what is left
-        // out on purpose apart from what was not meant to be.
-        let (drop_reasons, _, _) = crate::drops::line(frames);
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -12486,10 +12650,6 @@ impl Meter {
                 );
             }
         }
-        // Passes over the heap's buffer views for shaders that pick them by index.
-        let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
-        let picked_ms =
-            crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -12497,13 +12657,39 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
-        #[cfg(feature = "diagnostics")]
-        let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        // The counters the spike recorder reads went back to 0 above.
+        #[cfg(feature = "diagnostics")]
+        self.spikes.swapped();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // The fps line's figures, per frame over the whole window ([`FpsSum`]). Only the
+            // line's own names are shadowed: the other lines here keep the last second's
+            // `frames`, as their counters are per second.
+            let window = std::mem::take(&mut self.window);
+            let FpsLine {
+                fps,
+                ms,
+                cpu,
+                gpu,
+                copy_ms,
+                copy_mb,
+                texture_ms,
+                texture_mb,
+                back_ms,
+                back_mb,
+                draws,
+                dropped,
+                indirect,
+                picked,
+                picked_ms,
+            } = window.per_frame();
+            // Of dropped and indirect together, by reason (`crate::drops`): what is left out on
+            // purpose apart from what was not meant to be. Its tally is never reset (each call
+            // diffs against the call before), so asked once a window it covers the window.
+            let (drop_reasons, _, _) = crate::drops::line(window.frames as f64);
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -12611,12 +12797,17 @@ impl Meter {
                 );
             }
             #[cfg(feature = "diagnostics")]
-            tracing::info!(
-                "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
-                slow[0] as f64 / frames,
-                slow[1] as f64 / 1e3 / frames,
-                slow[2] as f64 / 1e3
-            );
+            {
+                // Taken once a window, over the window's frames: the whole 5 s, not the last second.
+                let slow = crate::watch::slow_asks();
+                let frames = (window.frames as f64).max(1.0);
+                tracing::info!(
+                    "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
+                    slow[0] as f64 / frames,
+                    slow[1] as f64 / 1e3 / frames,
+                    slow[2] as f64 / 1e3
+                );
+            }
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
@@ -12669,7 +12860,9 @@ impl Meter {
             );
             #[cfg(feature = "diagnostics")]
             {
-                let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                // Swapped once a window: over the window's frames, not the last second's.
+                let window_frames = (window.frames as f64).max(1.0);
+                let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / window_frames);
                 tracing::info!(
                     "what shaders wrote put into title memory per frame (VEXPORT_EXACT_BACK): {:.0} pieces in {:.0} writes, {:.1} MB; {:.0} pieces joined over gaps",
                     put[0],

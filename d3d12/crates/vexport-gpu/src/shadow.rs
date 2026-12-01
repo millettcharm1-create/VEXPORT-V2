@@ -372,6 +372,11 @@ pub(crate) struct Shadow {
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
     unsized_asks: AtomicU64,
+    /// Whether a draw's ask ([`find_any`]) ever took the window: such asks
+    /// take the longest window in their cell that holds them, and one let go
+    /// for a larger window that begins below the cell would be made again
+    /// ([`let_go_for_larger`]).
+    asked_any: std::sync::atomic::AtomicBool,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
@@ -401,6 +406,13 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With [`slot_move`]: the copy of the larger window holding this one
+    /// that its views move to. Once set, every refresh of this copy and every
+    /// write declared on it is also one of that copy ([`Shadow::refresh`],
+    /// [`Shadow::gpu_writes`]), for as long as this copy lives; never another.
+    forward: std::sync::OnceLock<Arc<Shadow>>,
+    /// Whether views of this copy may be made on `forward` now ([`Move`]).
+    forward_ready: std::sync::atomic::AtomicBool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1020,7 +1032,30 @@ static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// had 336 MB free at the least, and frames took up to 2 s, nearly all of it copies of title memory waiting for
 /// pages Windows had put on disk. No texture waited for room in that session.
 fn mapped_line_percent(pressured: bool, texture_room: u64) -> u64 {
-    if pressured { texture_room.saturating_sub(4).max(80) } else { 80 }
+    line_with(pressured, texture_room, mapped_line_asked())
+}
+
+/// [`mapped_line_percent`] with `VEXPORT_WINDOWS_BAR_LINE` (`asked`): while the PC's memory is under pressure, the
+/// line is the percent asked for instead of 4 below the textures' line, never past the textures' line itself
+/// (textures go first), nor below 80. Not set: as before.
+///
+/// Asked for on 2026-12-01 (resizable BAR, 16 GB BAR1 on an RTX 5070 Ti, GPU upload heaps supported): in session
+/// play-1130-230012 the card stood at 12,342 of a 14,483 MB budget (85 %) while the PC's memory it uses grew from
+/// 3,765 to 7,628 MB and the PC had 200 to 900 MB free; windows stopped going into the card's memory at 86 %, so
+/// the rest of them were the PC's. A higher line moves windows from the PC's memory into the card's, through BAR.
+fn line_with(pressured: bool, texture_room: u64, asked: Option<u64>) -> u64 {
+    if !pressured {
+        return 80;
+    }
+    match asked {
+        Some(asked) => asked.min(texture_room).max(80),
+        None => texture_room.saturating_sub(4).max(80),
+    }
+}
+
+fn mapped_line_asked() -> Option<u64> {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("VEXPORT_WINDOWS_BAR_LINE").ok().and_then(|v| v.trim().parse::<u64>().ok()))
 }
 
 fn once_mapped_line(line: u64) {
@@ -1054,7 +1089,7 @@ mod nesting_tests {
 
 #[cfg(test)]
 mod mapped_line_tests {
-    use super::mapped_line_percent;
+    use super::{line_with, mapped_line_percent};
 
     #[test]
     fn windows_take_more_of_the_card_only_while_the_pc_is_short_of_memory() {
@@ -1063,6 +1098,16 @@ mod mapped_line_tests {
         // Where textures stop earlier (80, with FSR frame generation), never below the old line.
         assert_eq!(mapped_line_percent(true, 80), 80);
         assert_eq!(mapped_line_percent(true, 97), 93);
+    }
+
+    /// `VEXPORT_WINDOWS_BAR_LINE`: the line asked for while the PC is short of memory, up to the textures' line.
+    #[test]
+    fn a_line_asked_for_stands_under_pressure_up_to_the_textures_line() {
+        assert_eq!(line_with(false, 90, Some(89)), 80);
+        assert_eq!(line_with(true, 90, Some(89)), 89);
+        assert_eq!(line_with(true, 90, Some(95)), 90);
+        assert_eq!(line_with(true, 90, Some(50)), 80);
+        assert_eq!(line_with(true, 90, None), 86);
     }
 }
 
@@ -3893,17 +3938,55 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        // Windows inside a larger one that nothing holds go first, idle or
+        // not ([`share`]); their names now stand for the larger one.
+        let mode = share();
+        let mut early = if mode == SHARE_OFF { Vec::new() } else { let_go_for_larger(&mut map, mode == SHARE_HOLDER) };
+        if !early.is_empty() {
+            let (went, bytes) = (early.len(), early.iter().map(|s| s.len).sum::<u64>());
+            crate::host::trail(|| {
+                format!(
+                    "sweep: {went} host copies of windows of title memory let go for a larger window that holds them ({} KiB), held by no list and no slot",
+                    bytes >> 10
+                )
+            });
+        }
+        // Windows that slots show move to the larger one's copy, and go
+        // once no slot shows them ([`slot_move`]).
+        let moved = if slot_moves_on() { move_slots(&mut map, mode == SHARE_HOLDER) } else { Vec::new() };
+        if !moved.is_empty() {
+            let (went, bytes) = (moved.len(), moved.iter().map(|s| s.len).sum::<u64>());
+            crate::host::trail(|| {
+                format!(
+                    "sweep: {went} host copies of windows of title memory let go once their slots showed a larger window's copy ({} KiB)",
+                    bytes >> 10
+                )
+            });
+            early.extend(moved);
+        }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        // (A name that stands for a copy holds it as its own key does.)
+        let names = names_of(&map.shared);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
+                held_by_table_alone(s, &names)
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        if !names.is_empty() && !gone.is_empty() {
+            let went: std::collections::HashSet<usize> = gone.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+            map.shared.retain(|_, s| !went.contains(&(Arc::as_ptr(s) as usize)));
+        }
+        drop(map);
+        for shadow in early {
+            // As below, but not counted with the idle ones.
+            crate::host::retire(shadow);
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -4028,6 +4111,39 @@ impl Shadow {
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
+        // The larger copy its views move to has the same bytes brought up to
+        // date ([`slot_move`]): a slot moved there is read in its place.
+        if let Some(to) = self.forward.get() {
+            to.refresh(list, address, len);
+        }
+    }
+
+    /// [`slot_move`]: the copies this one's refreshes and declared writes go
+    /// to as well, nearest first (each holds the one before it).
+    pub(crate) fn forwards(&self) -> impl Iterator<Item = &Arc<Shadow>> {
+        std::iter::successors(self.forward.get(), |s| s.forward.get())
+    }
+
+    /// [`slot_move`]: whether views of this copy may be made on a larger
+    /// window's copy now (cheap: one load).
+    pub(crate) fn moving(&self) -> bool {
+        self.forward_ready.load(Ordering::Acquire)
+    }
+
+    /// [`slot_move`]: the copy views of this one are made on now, past every
+    /// move that may be made (the farthest copy reached by moves that are
+    /// ready, one after the other), and how many bytes below this copy's
+    /// start it begins. `None`: views of this copy stay on it.
+    pub(crate) fn moved_to(&self) -> Option<(Arc<Shadow>, u64)> {
+        let mut at = self;
+        let mut to = None;
+        while at.forward_ready.load(Ordering::Acquire)
+            && let Some(next) = at.forward.get()
+        {
+            to = Some(next);
+            at = next;
+        }
+        to.map(|to| (to.clone(), self.start - to.start))
     }
 
     /// The bytes of the host buffer.
@@ -4060,6 +4176,7 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+            asked_any: Default::default(),
             written: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -4073,6 +4190,8 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            forward: std::sync::OnceLock::new(),
+            forward_ready: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -4093,6 +4212,12 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // A slot of this copy's moved to the larger copy may be the view
+        // written through ([`slot_move`]): what is written there is looked
+        // for there too.
+        if let Some(to) = self.forward.get() {
+            to.gpu_writes(list, address, len.min(self.left(address)));
+        }
         // (For indirect batches that end by what was written, `VEXPORT_INDIRECT_BATCH=3` and `4`:
         // the list keeps every range its shaders may write, whatever is done about copying it back.)
         if crate::draw::batch_spans() {
@@ -6080,7 +6205,7 @@ static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
 /// the lock is held and before anything is looked at, so a thread that took
 /// an answer out of its memory and finds the count as it was has an answer
 /// from before the window was counted as held by nobody else.
-fn loose_taking() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+fn loose_taking() -> std::sync::RwLockWriteGuard<'static, Windows> {
     let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
     map
@@ -6195,6 +6320,11 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        // (No name is given a copy in place, `share`; should one be, it goes
+        // with the copy.)
+        if !gone.is_empty() && !map.shared.is_empty() {
+            map.shared.retain(|_, s| !gone.iter().any(|g| Arc::ptr_eq(g, s)));
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -6477,6 +6607,494 @@ fn fine() -> bool {
     tails() || window() < WINDOW
 }
 
+/// [`share`]: every window has a copy of its own, as before.
+const SHARE_OFF: u8 = 0;
+/// [`share`]: a window shares the copy of a larger one that begins where it
+/// begins (the default).
+const SHARE_START: u8 = 1;
+/// [`share`]: also the copy of a larger one that begins lower.
+const SHARE_HOLDER: u8 = 2;
+
+/// How far below a window a larger one that holds it is looked for: the
+/// windows of asks with a length reach past their cell only as far as the
+/// ask does.
+const SHARE_REACH: u64 = 64 << 20;
+
+/// Whether a window of title memory outside buffers takes the copy of a
+/// larger window that holds it instead of a copy of its own
+/// (`VEXPORT_WINDOW_SHARE`). Measured in a gameplay log of 2026-11-30 on a
+/// 32 GB PC that sat at 150-600 MB free, the title page-faulting 6,000 to
+/// 16,000 times a frame: 5,668 MB of windows lay over 3,105 MB of title
+/// memory; 2,090 MB of them in windows wholly inside a larger one, 807 MB
+/// of those beginning where it begins (`VEXPORT_WINDOW_KB=1024`,
+/// `VEXPORT_WINDOW_TAILS=1`). Every one of those bytes is the PC's memory,
+/// and copied once for each window.
+///
+/// Why they were there, by the code: an ask by the range alone ([`find`]:
+/// every descriptor's view of such memory, and the pass that brings a
+/// slot's copy up to date) names its window by the ask and makes it,
+/// whatever larger window holds it, because a slot must find the same copy
+/// at every ask; views of the same memory whose ranges end in another MiB
+/// then make windows that begin together. They stay while any slot shows
+/// them and while asked for, which a slot of a ring is every frame:
+/// [`let_go_idle`] waits for no slot and no list to hold a window and for
+/// it to be idle 2 to 10 s. Draws ([`find_any`]) already take the longest
+/// window that holds them, and asks without a length the longest tail;
+/// what they leave behind is held by nobody for long and goes when idle.
+///
+/// `1` (the default): a name an ask by the range alone makes is given the
+/// copy of a larger window that begins where it begins, if there is one;
+/// and at the sweep before each submission a window that begins where a
+/// larger one begins, that nothing holds (no list, no slot, as
+/// [`let_go_idle`] asks) and that no ask without a length took, goes at
+/// once and its name is given the larger one's copy. Every offset into the
+/// copy is the same as in its own, so nothing that makes views of it,
+/// brings it up to date, guards it or copies back what shaders wrote sees
+/// a difference: they all take the one copy (`Shadow::gpu` counts from the
+/// copy's own start). A name stays with the copy it was given until that
+/// copy is let go ([`Windows::shared`]), so a slot and the pass that brings
+/// it up to date never disagree.
+/// `2`: also a larger window that begins lower. Every offset then counts
+/// from the larger window's start: a view whose bytes begin off 16 bytes
+/// may then be on or off its elements where it was not
+/// (`descriptor/host.rs` `view_home`: such a view then gets a copy of its
+/// own bytes, `exact`). A window a draw took is not let go for one
+/// beginning lower (the draw's next ask would not find that one, and would
+/// make it again).
+/// `0`: every window its own copy, as before.
+fn share() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| share_mode(std::env::var("VEXPORT_WINDOW_SHARE").ok().as_deref()))
+}
+
+/// [`share`] for a setting: `0` and `2` as they say, anything else `1`.
+fn share_mode(setting: Option<&str>) -> u8 {
+    match setting.map(str::trim) {
+        Some("0") => SHARE_OFF,
+        Some("2") => SHARE_HOLDER,
+        _ => SHARE_START,
+    }
+}
+
+/// Since the start: names given a larger window's copy when asked for, and
+/// the bytes their own copies would have had; windows let go for a larger
+/// one at the sweep, and their bytes ([`share`]).
+static SHARE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the start, the bytes of windows made inside a larger one, by the
+/// ask that made them: by the range alone ([`find`]), by a draw
+/// ([`find_any`]), without a length (a root view). For the memory line.
+#[cfg(feature = "diagnostics")]
+static MADE_INSIDE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Of `windows` (start, bytes), the one whose copy the window `(start,
+/// len)` takes ([`share`]): the longest other that holds it, which begins
+/// where it begins unless `lower`.
+fn share_of(windows: impl Iterator<Item = (u64, u64)>, (start, len): (u64, u64), lower: bool) -> Option<(u64, u64)> {
+    let others = windows.filter(|&(s, bytes)| (s, bytes) != (start, len) && bytes > len && (lower || s == start));
+    holder(others, start, start + len)
+}
+
+/// For each of `windows` (start, bytes, whether its copy may be taken; in
+/// order of start, then bytes, as the table has them), the window it would
+/// be let go for at the sweep ([`let_go_for_larger`]): the longest that
+/// begins where it begins, is longer and may be taken; or else, with
+/// `lower`, the one reaching farthest of those that begin below it (the
+/// longest of them where several reach as far), if it holds it.
+fn holders_of(windows: &[(u64, u64, bool)], lower: bool) -> Vec<Option<usize>> {
+    let n = windows.len();
+    let mut out = vec![None; n];
+    // Of the windows that begin before the group looked at and may be
+    // taken: (end, index) of the one reaching farthest.
+    let mut reach: Option<(u64, usize)> = None;
+    let mut i = 0;
+    while i < n {
+        let start = windows[i].0;
+        let mut j = i;
+        while j < n && windows[j].0 == start {
+            j += 1;
+        }
+        // Sorted by length within the group: the last that may be taken is
+        // the longest.
+        let longest = (i..j).rev().find(|&k| windows[k].2);
+        for k in i..j {
+            let end = start + windows[k].1;
+            out[k] = longest.filter(|&l| windows[l].1 > windows[k].1);
+            if out[k].is_none()
+                && lower
+                && let Some((reached, r)) = reach
+                && reached >= end
+            {
+                out[k] = Some(r);
+            }
+        }
+        if let Some(l) = longest {
+            let end = start + windows[l].1;
+            if reach.is_none_or(|(reached, _)| end > reached) {
+                reach = Some((end, l));
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+/// The windows that go at the sweep ([`let_go_for_larger`]): those that may
+/// (`free`) and have a holder ([`holders_of`]), each with the window its
+/// name is given, past holders that go as well (a holder is always larger,
+/// so the chain ends).
+fn moves(holders: &[Option<usize>], free: &[bool]) -> Vec<(usize, usize)> {
+    let goes = |i: usize| free[i] && holders[i].is_some();
+    (0..holders.len())
+        .filter(|&i| goes(i))
+        .map(|i| {
+            let mut to = holders[i].unwrap_or(i);
+            while goes(to)
+                && let Some(next) = holders[to]
+            {
+                to = next;
+            }
+            (i, to)
+        })
+        .collect()
+}
+
+/// For each of `windows` (start, bytes; in order of start, then length),
+/// whether it lies wholly inside a larger one (as [`nesting`] counts them).
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+fn inside_larger(windows: &[(u64, u64)]) -> Vec<bool> {
+    let mut out = vec![false; windows.len()];
+    let mut before_end = 0;
+    let mut i = 0;
+    while i < windows.len() {
+        let start = windows[i].0;
+        let mut j = i;
+        while j < windows.len() && windows[j].0 == start {
+            j += 1;
+        }
+        let longest = start + windows[j - 1].1;
+        for k in i..j {
+            let end = start + windows[k].1;
+            out[k] = end < longest || before_end >= end;
+        }
+        before_end = before_end.max(longest);
+        i = j;
+    }
+    out
+}
+
+/// At the sweep ([`let_go_idle`], `map` held): the windows that lie in a
+/// larger one whose copy they may share ([`share`]) and that nothing holds
+/// go now, idle or not, and their names (and the names that stood for
+/// them) are given the larger one's copy. Nothing holds them: no list not
+/// yet reset, no pass over the heap, no submission comparing them, no
+/// descriptor slot; no ask without a length took them (such an ask takes
+/// the longest tail, which a name is not, and would make the window
+/// again). Returns the copies let go, for [`crate::host::retire`].
+fn let_go_for_larger(map: &mut Windows, lower: bool) -> Vec<Arc<Shadow>> {
+    let names = names_of(&map.shared);
+    let windows: Vec<(u64, u64, bool)> = map.own.iter().map(|(&(start, len), s)| (start, len, s.place.is_none())).collect();
+    let holders = holders_of(&windows, lower);
+    // (The cheap tests first: a slot is asked of the buffer last.)
+    let free: Vec<bool> = map
+        .own
+        .values()
+        .zip(&holders)
+        .map(|(s, holder)| {
+            holder.is_some_and(|h| windows[h].0 == s.start || !s.asked_any.load(Ordering::Relaxed))
+                && s.place.is_none()
+                && s.unsized_asks.load(Ordering::Relaxed) == 0
+                // (One whose views move goes for the copy they move to:
+                // [`move_slots`].)
+                && s.forward.get().is_none()
+                && held_by_table_alone(s, &names)
+                && crate::host::references(&s.buffer) == 1
+        })
+        .collect();
+    let moved = moves(&holders, &free);
+    if moved.is_empty() {
+        return Vec::new();
+    }
+    let mut gone = Vec::with_capacity(moved.len());
+    for (from, to) in moved {
+        let (from, to) = ((windows[from].0, windows[from].1), (windows[to].0, windows[to].1));
+        let (Some(larger), Some(shadow)) = (map.own.get(&to).cloned(), map.own.remove(&from)) else {
+            continue;
+        };
+        // A name that stands for another copy already keeps it.
+        map.shared.entry(from).or_insert_with(|| larger.clone());
+        for name in map.shared.values_mut() {
+            if Arc::ptr_eq(name, &shadow) {
+                *name = larger.clone();
+            }
+        }
+        SHARE_STATS[2].fetch_add(1, Ordering::Relaxed);
+        SHARE_STATS[3].fetch_add(shadow.len, Ordering::Relaxed);
+        gone.push(shadow);
+    }
+    gone
+}
+
+/// Whether the slots that show a window lying in a larger one whose copy it
+/// may share ([`share`]) are moved to the larger one's copy, so that the
+/// window's own copy can go (`VEXPORT_WINDOW_SLOT_MOVE`; on unless `0`, and
+/// only with [`share`] on: beginning where the larger begins, or with
+/// `VEXPORT_WINDOW_SHARE=2` lower too).
+///
+/// Measured in a gameplay log of 2026-12-01 with [`share`] on: "the 4142 MB
+/// of windows lie over 2589 MB of title memory; 1205 MB of them in windows
+/// that lie wholly inside a larger one, 440 MB of those beginning where it
+/// begins; since the start 735 asks took a larger window's copy (795 MB) and
+/// 1521 windows held by nothing went for a larger one at once (1639 MB); ...
+/// inside a larger one now: 1203 MB shown by slots, 0 MB held by lists, 0 MB
+/// asked for without a length, 2 MB held by nothing". The PC sat at 400-900
+/// MB free and the title's CPU frame stalled 150 ms to 3.3 s on page faults:
+/// the 1.2 GB left are windows that a descriptor slot shows the whole time,
+/// which [`let_go_for_larger`] cannot let go because the slot keeps their
+/// buffer. Of them up to 440 MB begin where their larger window begins (the
+/// default moves those), the rest lower (`VEXPORT_WINDOW_SHARE=2`).
+///
+/// A window W goes for the larger window L whose copy its name would be
+/// given ([`holders_of`], as [`let_go_for_larger`] picks it, past moves under
+/// way from L), in steps at the sweeps ([`move_slots`]), so that every slot
+/// shows bytes as new as before and nothing the card may read is freed:
+///
+/// 1. From the sweep the move begins at, every refresh of W and every write
+///    declared on it is one of L as well (`Shadow::forward`): every list
+///    recorded from then on brings L's bytes of W's ranges up to date where
+///    it brings W's.
+/// 2. Once [`MOVE_FRAMES`] frames have begun since, and every submission
+///    begun or queued then has finished, every list still to run was
+///    recorded in step 1 (the title records and submits a list within a
+///    frame or two; a list held longer than that and run later would read
+///    L's bytes as the lists of step 1 last brought them up). From then on
+///    a view of W is made on L instead (`descriptor/host.rs` `buffer_srv`,
+///    `buffer_uav`, `constant_view`): when the title writes a slot again,
+///    and when the pass over the heap's buffer views looks at a slot that
+///    shows W (`HostHeap::move_to_larger`; a slot of a constant buffer view
+///    it does not look at moves only when written again, and keeps W till
+///    then). The view shows the same bytes: its
+///    offset counts from L's start, and it is moved only where that changes
+///    nothing of how it is made (W lies at a multiple of 256 bytes and of
+///    the view's elements in L: always, where both begin together; else the
+///    view stays on W, and so does W). The pass that brings it up to date
+///    still finds W by the view's name, and brings L up to date with it
+///    (step 1). The slot lets go of W's buffer as a slot does: after the
+///    bury lag (`crate::host::retire_resource`).
+/// 3. At the first sweep that finds no slot or list holding W's buffer, W
+///    leaves the table and its names stand for L, as [`let_go_for_larger`]
+///    gives them; W goes once nothing holds it (the lists that hold it are
+///    reset, the heap pass looks at its slots again), with the bury lag.
+///
+/// Not moved: a window shaders were ever declared to write (its views and
+/// the larger one's would then see each other's writes only by way of title
+/// memory: views that move would stop seeing writes through views still on
+/// it), one in place, one asked for without a length, one a draw took where
+/// L begins lower ([`let_go_for_larger`] says why), one shaders may write
+/// whose L they may not. A window some slot keeps showing (one the pass
+/// does not look at and the title does not write again, a view not made the
+/// same way on L) stays, its refreshes made twice, in both copies.
+/// `0`: none of this; a slot keeps the window it shows, as before.
+///
+/// Off unless `VEXPORT_WINDOW_SLOT_MOVE=1` (2026-12-01). Measured on the title, the same save with nobody at the
+/// controls: it did what it is for (windows inside a larger one that begins where they begin, 471 MB in session
+/// play-1130-220331, 25 MB in play-1130-223312), but windows went on being made and moved: 5,067 began to move in
+/// 5 minutes (5,939 MB), 78,512 slots moved, windows made inside a larger one by views 4,649 MB against 1,445 MB,
+/// and the frame paid for it: the guards' waits 1.0 to 17.3 ms a frame, page faults 1,337 to 4,587 a frame, the
+/// world's median 25.8 to 19.7 fps. Each move refreshes both copies for three frames and guards the larger copy's
+/// memory again. Worth trying again only with what keeps the same windows from being made and moved over and
+/// over.
+fn slot_move() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| slot_move_mode(std::env::var("VEXPORT_WINDOW_SLOT_MOVE").ok().as_deref()))
+}
+
+/// [`slot_move`] for a setting: off unless given and not `0`.
+fn slot_move_mode(setting: Option<&str>) -> bool {
+    setting.map(str::trim).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Whether [`slot_move`] is on (with [`share`]).
+pub(crate) fn slot_moves_on() -> bool {
+    share() != SHARE_OFF && slot_move()
+}
+
+/// [`slot_move`] step 2: frames that begin after a move began before the
+/// submissions begun or queued then are waited for.
+const MOVE_FRAMES: u64 = 3;
+
+/// A window whose views move to a larger window's copy ([`slot_move`]).
+struct Move {
+    from: Arc<Shadow>,
+    /// The copy they move to (`from.forward`).
+    to: Arc<Shadow>,
+    /// The frame the move began in.
+    frame: u64,
+    /// Once [`MOVE_FRAMES`] frames have begun since: the number of the last
+    /// submission begun or queued then.
+    after: Option<u64>,
+}
+
+/// [`slot_move`] step 2 for a move begun in frame `began` (with `after` as
+/// [`Move::after`]), at frame `frame`, with `begun` the last submission
+/// begun or queued and `finished` the last of which all before it finished:
+/// the move's `after`, and whether its views may move now.
+fn move_ready(began: u64, after: Option<u64>, frame: u64, begun: u64, finished: u64) -> (Option<u64>, bool) {
+    let after = after.or_else(|| (frame >= began.saturating_add(MOVE_FRAMES)).then_some(begun));
+    (after, after.is_some_and(|after| finished >= after))
+}
+
+/// Since the start ([`slot_move`]): windows whose views began to move, and
+/// their bytes; slots the heap pass moved; views made on a larger window's
+/// copy in a window's stead (those included); windows that went once no
+/// slot showed them, and their bytes.
+static MOVE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A view was made on a larger window's copy in a window's stead
+/// ([`slot_move`]); `by_pass`: the heap pass moved a slot so.
+pub(crate) fn slot_moved(by_pass: bool) {
+    MOVE_STATS[if by_pass { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The copy `to` stands as in the table: itself, or where it went if a move
+/// of its own took it out ([`slot_move`] step 3).
+fn standing(map: &Windows, mut to: Arc<Shadow>) -> Arc<Shadow> {
+    loop {
+        if map.own.get(&(to.start, to.len)).is_some_and(|s| Arc::ptr_eq(s, &to)) {
+            return to;
+        }
+        match to.forward.get() {
+            Some(next) => to = next.clone(),
+            None => return to,
+        }
+    }
+}
+
+/// At the sweep ([`let_go_idle`], `map` held, after [`let_go_for_larger`]):
+/// [`slot_move`]'s steps. Moves under way become ready (step 2) or end
+/// (step 3); windows that a slot or a list holds and that lie in a larger
+/// one they may share the copy of begin to move (step 1). Returns the
+/// copies let go, for [`crate::host::retire`].
+fn move_slots(map: &mut Windows, lower: bool) -> Vec<Arc<Shadow>> {
+    let frame = crate::frame::current();
+    let (started, finished) = crate::host::submissions();
+    let begun = started + crate::queue::queued();
+    let mut gone = Vec::new();
+    let mut i = 0;
+    while i < map.moving.len() {
+        let m = &mut map.moving[i];
+        if !m.from.forward_ready.load(Ordering::Relaxed) {
+            // (Ready at this sweep: it ends at a later one at the soonest.)
+            let (after, ready) = move_ready(m.frame, m.after, frame, begun, finished);
+            m.after = after;
+            if ready {
+                m.from.forward_ready.store(true, Ordering::Release);
+            }
+            i += 1;
+            continue;
+        }
+        // Still shown by a slot, or kept by a list (`LOOSE_CHANGED` was
+        // counted up before this look: a view made on W meanwhile is made
+        // again, `still_found`).
+        if crate::host::references(&m.from.buffer) > 1 {
+            i += 1;
+            continue;
+        }
+        let m = map.moving.swap_remove(i);
+        let key = (m.from.start, m.from.len);
+        if map.own.get(&key).is_some_and(|s| Arc::ptr_eq(s, &m.from)) {
+            map.own.remove(&key);
+        }
+        let to = standing(map, m.to);
+        // A name that stands for another copy already keeps it.
+        map.shared.entry(key).or_insert_with(|| to.clone());
+        for name in map.shared.values_mut() {
+            if Arc::ptr_eq(name, &m.from) {
+                *name = to.clone();
+            }
+        }
+        MOVE_STATS[4].fetch_add(1, Ordering::Relaxed);
+        MOVE_STATS[5].fetch_add(m.from.len, Ordering::Relaxed);
+        gone.push(m.from);
+    }
+    let windows: Vec<(u64, u64, bool)> = map.own.iter().map(|(&(start, len), s)| (start, len, s.place.is_none())).collect();
+    let holders = holders_of(&windows, lower);
+    // (The cheap tests first: the buffer is asked last.)
+    let movable: Vec<bool> = map
+        .own
+        .values()
+        .zip(&holders)
+        .map(|(s, holder)| {
+            holder.is_some_and(|h| windows[h].0 == s.start || !s.asked_any.load(Ordering::Relaxed))
+                && s.window
+                && s.place.is_none()
+                && s.forward.get().is_none()
+                && !s.written.load(Ordering::Relaxed)
+                && s.unsized_asks.load(Ordering::Relaxed) == 0
+                && crate::host::references(&s.buffer) > 1
+        })
+        .collect();
+    let pairs = moves(&holders, &movable);
+    if pairs.is_empty() {
+        return gone;
+    }
+    let shadows: Vec<Arc<Shadow>> = map.own.values().cloned().collect();
+    for (from, to) in pairs {
+        let from = shadows[from].clone();
+        // Past the moves under way from the larger one.
+        let to = shadows[to].forwards().last().cloned().unwrap_or_else(|| shadows[to].clone());
+        // Unordered access views move too: not to a copy shaders may not
+        // write where they may write this one.
+        let write = crate::descriptor::host::shaders_write;
+        if (write(&from.buffer) && !write(&to.buffer)) || from.forward.set(to.clone()).is_err() {
+            continue;
+        }
+        MOVE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        MOVE_STATS[1].fetch_add(from.len, Ordering::Relaxed);
+        map.moving.push(Move { from, to, frame, after: None });
+    }
+    gone
+}
+
+/// [`slot_move`]: a number for the maker of a view to read before it asks for
+/// a copy, and to compare after ([`still_found`]).
+pub(crate) fn table_epoch() -> u64 {
+    LOOSE_CHANGED.load(Ordering::SeqCst)
+}
+
+/// [`slot_move`]: whether `found`, the copy [`find`] gave for `[address,
+/// address + len)` after `epoch` ([`table_epoch`]) was read, still stands
+/// for it, now that the view made on it (or in its stead) holds its buffer.
+/// `false`: the view is to be made again. The sweep counts [`LOOSE_CHANGED`]
+/// up before it looks whether anything holds a window's buffer ([`move_slots`]
+/// step 3), so a maker that took the buffer and then finds the count as it
+/// was was seen holding it; one that finds it changed asks again, and is
+/// given the copy the window's names stand for now.
+pub(crate) fn still_found(epoch: u64, found: &Arc<Shadow>, address: u64, len: u64) -> bool {
+    if !found.window || !slot_moves_on() {
+        return true;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    table_epoch() == epoch || find(address, len).is_some_and(|again| Arc::ptr_eq(&again, found))
+}
+
+/// For the memory line, what [`slot_move`] did: since the start, windows
+/// whose views began to move and their bytes, slots the heap pass moved,
+/// views made on a larger window's copy in a window's stead, windows that
+/// went once no slot showed them and their bytes; and the moves under way
+/// now and their bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn slot_moves() -> [u64; 8] {
+    let mut out = [0u64; 8];
+    for (i, n) in MOVE_STATS.iter().enumerate() {
+        out[i] = n.load(Ordering::Relaxed);
+    }
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    out[6] = loose.moving.len() as u64;
+    out[7] = loose.moving.iter().map(|m| m.from.len).sum();
+    out
+}
+
 /// For the memory line: the bytes of title memory the windows alive lie
 /// over (each byte once), beside the windows' own bytes in
 /// [`memory`]: the difference is memory that is in more than one window,
@@ -6500,6 +7118,48 @@ pub(crate) fn window_cover() -> u64 {
 pub(crate) fn window_nesting() -> [u64; 2] {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     nesting(loose.keys().copied())
+}
+
+/// For the memory line, what [`share`] did: names that stand for a larger
+/// window's copy now and the bytes their own copies would have; since the
+/// start, names given a larger window's copy when asked for and their
+/// bytes, windows let go for a larger one at the sweep and their bytes; the
+/// bytes of windows made inside a larger one since the start, by the ask
+/// that made them (by the range alone, by a draw, without a length); and of
+/// the windows inside a larger one now, the bytes of those a descriptor
+/// slot shows, of the others those a list holds, of the others those asked
+/// for without a length, and of the rest (held by nothing: they wait to be
+/// idle).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_sharing() -> [u64; 13] {
+    let mut out = [0u64; 13];
+    for (i, n) in SHARE_STATS.iter().enumerate() {
+        out[2 + i] = n.load(Ordering::Relaxed);
+    }
+    for (i, n) in MADE_INSIDE.iter().enumerate() {
+        out[6 + i] = n.load(Ordering::Relaxed);
+    }
+    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    out[0] = loose.shared.len() as u64;
+    out[1] = loose.shared.keys().map(|&(_, bytes)| bytes).sum();
+    let names = names_of(&loose.shared);
+    let keys: Vec<(u64, u64)> = loose.keys().copied().collect();
+    for (s, inside) in loose.values().zip(inside_larger(&keys)) {
+        if !inside {
+            continue;
+        }
+        let why = if crate::host::references(&s.buffer) > 1 {
+            0
+        } else if !held_by_table_alone(s, &names) {
+            1
+        } else if s.unsized_asks.load(Ordering::Relaxed) > 0 {
+            2
+        } else {
+            3
+        };
+        out[9 + why] += s.len;
+    }
+    out
 }
 
 /// See [`window_nesting`]: `windows` (start, bytes) in order of start, then
@@ -6635,7 +7295,66 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 /// Copies of title memory outside buffers, by (start, length).
-static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+static LOOSE: std::sync::RwLock<Windows> = std::sync::RwLock::new(Windows::new());
+
+/// The windows of title memory outside buffers ([`LOOSE`]): each its own
+/// copy, by (start, bytes), which is what the table derefs to and all that
+/// counts, lets go or chooses among windows looks at; and the names of
+/// windows that stand for the copy of a larger window holding them
+/// ([`share`]), which only asks by the range alone look at.
+struct Windows {
+    own: BTreeMap<(u64, u64), Arc<Shadow>>,
+    /// (start, bytes) of a window an ask by the range alone names, and the
+    /// larger window's copy it was given. Looked at before `own`: once a
+    /// descriptor slot shows the copy a name was given, every later ask of
+    /// the name (and the pass that brings the slot's copy up to date) finds
+    /// that copy, even if a window of the same name is made meanwhile by an
+    /// ask that may take any window or gives no length. A name goes with
+    /// the copy it stands for.
+    shared: BTreeMap<(u64, u64), Arc<Shadow>>,
+    /// The windows of `own` whose views are moving to a larger window's copy
+    /// ([`slot_move`]), until they go.
+    moving: Vec<Move>,
+}
+
+impl Windows {
+    const fn new() -> Self {
+        Windows {
+            own: BTreeMap::new(),
+            shared: BTreeMap::new(),
+            moving: Vec::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for Windows {
+    type Target = BTreeMap<(u64, u64), Arc<Shadow>>;
+    fn deref(&self) -> &Self::Target {
+        &self.own
+    }
+}
+
+impl std::ops::DerefMut for Windows {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.own
+    }
+}
+
+/// How many names of [`Windows::shared`] stand for each copy, by the
+/// copy's address: they hold it as the table does.
+fn names_of(shared: &BTreeMap<(u64, u64), Arc<Shadow>>) -> std::collections::HashMap<usize, usize> {
+    let mut names = std::collections::HashMap::new();
+    for shadow in shared.values() {
+        *names.entry(Arc::as_ptr(shadow) as usize).or_insert(0) += 1;
+    }
+    names
+}
+
+/// Whether only the table holds `shadow`: its own key and the names that
+/// stand for it (`names`, [`names_of`]).
+fn held_by_table_alone(shadow: &Arc<Shadow>, names: &std::collections::HashMap<usize, usize>) -> bool {
+    Arc::strong_count(shadow) == 1 + names.get(&(Arc::as_ptr(shadow) as usize)).copied().unwrap_or(0)
+}
 
 /// An ask of `[address, end)` was answered with a window: it was used now,
 /// and what was asked of it is noted.
@@ -6659,12 +7378,22 @@ fn note_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    // An ask by the range alone that gives a length (a descriptor's view):
+    // the only kind that takes a name given a larger window's copy
+    // ([`share`]), and the only kind given one.
+    let by_name = !unsized_ask && !(any && fine());
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| note_ask(shadow, address, end, unsized_ask);
+    let note = |shadow: &Shadow| {
+        note_ask(shadow, address, end, unsized_ask);
+        if any && fine() && !unsized_ask && !shadow.asked_any.load(Ordering::Relaxed) {
+            shadow.asked_any.store(true, Ordering::Relaxed);
+        }
+    };
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let shared = if by_name { map.shared.get(&named) } else { None };
+        if let Some(shadow) = shared.or_else(|| map.get(&named)) {
             note(shadow);
             return Some(shadow.clone());
         }
@@ -6682,7 +7411,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     } else {
         named
     };
-    if let Some(shadow) = map.get(&(start, len)) {
+    let shared = if by_name { map.shared.get(&(start, len)) } else { None };
+    if let Some(shadow) = shared.or_else(|| map.get(&(start, len))) {
         note(shadow);
         return Some(shadow.clone());
     }
@@ -6695,6 +7425,34 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         drop(map);
         elide::made(&shadow);
         return Some(shadow);
+    }
+    // For the memory line: why windows lie in larger ones (made inside one,
+    // by which kind of ask; counted before `share` takes any of them).
+    #[cfg(feature = "diagnostics")]
+    {
+        let there = map.range((start.saturating_sub(SHARE_REACH), 0)..=(start, u64::MAX)).map(|(key, _)| *key);
+        if holder(there, start, start + len).is_some() {
+            let kind = if unsized_ask { 2 } else if by_name { 0 } else { 1 };
+            MADE_INSIDE[kind].fetch_add(len, Ordering::Relaxed);
+        }
+    }
+    // The copy of a larger window that holds it, instead of a copy of its
+    // own ([`share`]): for an ask by the range alone, of a name nothing
+    // stands under yet.
+    let mode = share();
+    if by_name && mode != SHARE_OFF {
+        let lower = mode == SHARE_HOLDER;
+        let from = if lower { (start.saturating_sub(SHARE_REACH), 0) } else { (start, len.saturating_add(1)) };
+        let there = map.range(from..=(start, u64::MAX)).filter(|(_, s)| s.place.is_none()).map(|(key, _)| *key);
+        if let Some(key) = share_of(there, (start, len), lower)
+            && let Some(larger) = map.get(&key).cloned()
+        {
+            note(&larger);
+            map.shared.insert((start, len), larger.clone());
+            SHARE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            SHARE_STATS[1].fetch_add(len, Ordering::Relaxed);
+            return Some(larger);
+        }
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
@@ -6893,9 +7651,178 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        MOVE_FRAMES, SHARE_HOLDER, SHARE_OFF, SHARE_START, WINDOW, cover, default_card_limits_mb, grid, holder,
+        holders_of, inside_larger, longest_tail, move_ready, moves, nesting, resolve_card_limits, share_mode, share_of,
+        slot_move_mode, tail_of, window_of,
     };
+
+    const M: u64 = 1 << 20;
+
+    /// `VEXPORT_WINDOW_SLOT_MOVE`: on unless `0`.
+    #[test]
+    fn slot_moves_are_off_unless_turned_on() {
+        assert!(!slot_move_mode(None));
+        assert!(!slot_move_mode(Some("")));
+        assert!(slot_move_mode(Some("1")));
+        assert!(slot_move_mode(Some("2")));
+        assert!(!slot_move_mode(Some("0")));
+        assert!(!slot_move_mode(Some(" 0 ")));
+    }
+
+    /// A move's views may move only once `MOVE_FRAMES` frames have begun
+    /// since it began and every submission begun or queued then has
+    /// finished; the submissions waited for are those of that moment, not
+    /// of a later one.
+    #[test]
+    fn views_move_once_what_ran_before_the_move_has_finished() {
+        let began = 100;
+        // Too soon, whatever has finished.
+        assert_eq!(move_ready(began, None, began, 50, 50), (None, false));
+        assert_eq!(move_ready(began, None, began + MOVE_FRAMES - 1, 50, 50), (None, false));
+        // The frames are there: wait for the submissions of now.
+        assert_eq!(move_ready(began, None, began + MOVE_FRAMES, 60, 55), (Some(60), false));
+        // Later sweeps wait for those, not for the newer ones.
+        assert_eq!(move_ready(began, Some(60), began + 9, 90, 59), (Some(60), false));
+        assert_eq!(move_ready(began, Some(60), began + 9, 90, 60), (Some(60), true));
+        // Nothing running when the frames are there: at once.
+        assert_eq!(move_ready(began, None, began + MOVE_FRAMES + 5, 70, 70), (Some(70), true));
+        // (No overflow at the end of the frame count.)
+        assert_eq!(move_ready(u64::MAX - 1, None, u64::MAX - 1, 1, 1), (None, false));
+    }
+
+    /// The windows whose views move are those that may and lie in a larger
+    /// one, each going for the larger window its name would be given, past
+    /// one that moves as well.
+    #[test]
+    fn windows_whose_slots_move_go_for_the_window_their_names_would_take() {
+        // (0, 1 MiB) and (0, 2 MiB) in (0, 4 MiB); (1 MiB, 1 MiB) in
+        // (1 MiB, 2 MiB); (8 MiB, 1 MiB) alone.
+        let windows = [
+            (0, M, true),
+            (0, 2 * M, true),
+            (0, 4 * M, true),
+            (M, M, true),
+            (M, 2 * M, true),
+            (8 * M, M, true),
+        ];
+        let holders = holders_of(&windows, false);
+        assert_eq!(holders, [Some(2), Some(2), None, Some(4), None, None]);
+        // Every window a slot shows that may move.
+        let movable = [true, true, true, true, true, true];
+        assert_eq!(moves(&holders, &movable), [(0, 2), (1, 2), (3, 4)]);
+        // (0, 2 MiB) written by shaders: not moved; the others as before.
+        let movable = [true, false, true, true, true, true];
+        assert_eq!(moves(&holders, &movable), [(0, 2), (3, 4)]);
+        // With `lower`, (1 MiB, 1 MiB) takes the longer window of its start
+        // first.
+        assert_eq!(holders_of(&windows, true)[3], Some(4));
+    }
+
+    /// `VEXPORT_WINDOW_SHARE`: on (beginning where the larger begins)
+    /// unless `0`; `2` takes larger windows that begin lower too.
+    #[test]
+    fn window_sharing_is_on_unless_turned_off() {
+        assert_eq!(share_mode(None), SHARE_START);
+        assert_eq!(share_mode(Some("1")), SHARE_START);
+        assert_eq!(share_mode(Some(" 0 ")), SHARE_OFF);
+        assert_eq!(share_mode(Some("2")), SHARE_HOLDER);
+        assert_eq!(share_mode(Some("yes")), SHARE_START);
+    }
+
+    /// A name takes the longest larger window that holds it: beginning where
+    /// it begins, or with `lower` anywhere below; never itself, never one
+    /// that does not hold all of it, never one of the same size.
+    #[test]
+    fn a_window_takes_the_longest_larger_one_that_holds_it() {
+        // A cell's 1 MiB window at its start, its 2 MiB and 4 MiB windows
+        // beginning there too, a tail from 256 KiB, and a window from 3 MiB
+        // reaching into the next cell.
+        let windows = [(0, M), (0, 2 * M), (0, 4 * M), (M / 4, 4 * M - M / 4), (3 * M, 3 * M)];
+        let all = || windows.into_iter();
+        assert_eq!(share_of(all(), (0, M), false), Some((0, 4 * M)));
+        assert_eq!(share_of(all(), (0, 2 * M), false), Some((0, 4 * M)));
+        // The longest of its start: nothing to share.
+        assert_eq!(share_of(all(), (0, 4 * M), false), None);
+        assert_eq!(share_of(all(), (0, 4 * M), true), None);
+        // A window in the middle shares only with `lower`.
+        assert_eq!(share_of(all(), (M, M), false), None);
+        assert_eq!(share_of(all(), (M, M), true), Some((0, 4 * M)));
+        // Across the cell's end: only the window from 3 MiB holds it.
+        assert_eq!(share_of(all(), (3 * M, 2 * M), false), Some((3 * M, 3 * M)));
+        assert_eq!(share_of(all(), (2 * M, 2 * M), true), Some((0, 4 * M)));
+        // Reaching past every window: held by none.
+        assert_eq!(share_of(all(), (2 * M, 3 * M), true), None);
+        // A window that is there already is not its own holder.
+        assert_eq!(share_of([(5 * M, M)].into_iter(), (5 * M, M), true), None);
+    }
+
+    /// At the sweep: a window goes for the longest of its start that may be
+    /// taken, or with `lower` for the one reaching farthest from below; a
+    /// window in place (may not be taken) is passed over.
+    #[test]
+    fn the_sweep_finds_the_window_each_goes_for() {
+        let windows = [
+            (0, M, true),
+            (0, 2 * M, true),
+            (0, 4 * M, false), // in place: not taken
+            (M, M, true),
+            (M, 2 * M, true),
+            (3 * M, M, true),
+            (8 * M, M, true),
+        ];
+        let same = holders_of(&windows, false);
+        assert_eq!(same, [Some(1), None, None, Some(4), None, None, None]);
+        let lower = holders_of(&windows, true);
+        // (1 MiB, 1 MiB) takes the longer window of its own start first;
+        // (0, 2 MiB) reaches farthest of what may be taken below 1 MiB, short
+        // of (1 MiB, 2 MiB)'s end; (1 MiB, 2 MiB) reaches 3 MiB, short of
+        // (3 MiB, 1 MiB)'s end.
+        assert_eq!(lower, [Some(1), None, None, Some(4), None, None, None]);
+        let reaching = [(0, 4 * M, true), (M, M, true), (M, 3 * M, true), (2 * M, M, true), (5 * M, M, true)];
+        assert_eq!(holders_of(&reaching, false), [None, Some(2), None, None, None]);
+        assert_eq!(holders_of(&reaching, true), [None, Some(2), Some(0), Some(0), None]);
+        // Of two that reach as far the longest is taken.
+        let tie = [(0, 4 * M, true), (M, 3 * M, true), (2 * M, M, true)];
+        assert_eq!(holders_of(&tie, true), [None, Some(0), Some(0)]);
+        assert!(holders_of(&[], true).is_empty());
+    }
+
+    /// A window that goes is given the holder its own holder goes for, if
+    /// that one goes too; one that may not go, or has no holder, stays.
+    #[test]
+    fn windows_go_for_a_holder_that_stays() {
+        // 0 in 1 in 2; 3 in nothing.
+        let holders = [Some(1), Some(2), None, None];
+        assert_eq!(moves(&holders, &[true, true, true, true]), [(0, 2), (1, 2)]);
+        assert_eq!(moves(&holders, &[true, false, false, false]), [(0, 1)]);
+        assert_eq!(moves(&holders, &[false, true, false, false]), [(1, 2)]);
+        assert!(moves(&holders, &[false; 4]).is_empty());
+    }
+
+    /// What the memory line counts inside a larger window, window by window,
+    /// is what `nesting` sums.
+    #[test]
+    fn windows_inside_larger_ones_are_those_nesting_counts() {
+        let windows = [(0, M), (0, 4 * M), (2 * M, M), (2 * M, 2 * M), (100 * M, M)];
+        let inside = inside_larger(&windows);
+        assert_eq!(inside, [true, false, true, true, false]);
+        let bytes: u64 = windows.iter().zip(&inside).filter(|(_, i)| **i).map(|(w, _)| w.1).sum();
+        assert_eq!(bytes, nesting(windows.into_iter())[0]);
+        assert!(inside_larger(&[]).is_empty());
+    }
+
+    /// A name given a larger window's copy reads every byte at the same
+    /// offset from the copy's start as its own copy would, when the two
+    /// begin together; a view's offset counts from the copy it was given.
+    #[test]
+    fn a_shared_copy_keeps_offsets_from_its_own_start() {
+        let (named, larger) = ((0x40_0000u64, M), (0x40_0000u64, 3 * M));
+        let held = share_of([larger].into_iter(), named, false).unwrap();
+        for address in [named.0, named.0 + 0x1234, named.0 + named.1 - 4] {
+            assert_eq!(address - held.0, address - named.0);
+            assert!(address < held.0 + held.1);
+        }
+    }
 
     /// `VEXPORT_CARD_RESERVE_BUDGETS` (after TaynanGT/Vice-Tay f3dfb5b): off, the texture queue
     /// keeps at most 1 GiB for buffers and nothing for windows, which stop at eight tenths of

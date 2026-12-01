@@ -1756,6 +1756,18 @@ thread_local! {
     pub(crate) static HOT_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`port_guard`], for what this thread does.
     pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How long this thread's refreshes wait between their look at a run and
+    /// their claims of it ([`protect_claimed`]): a race made wide.
+    static CLAIM_PAUSE_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Spins for `pause`.
+#[cfg(test)]
+fn spin_for(pause: std::time::Duration) {
+    let began = std::time::Instant::now();
+    while began.elapsed() < pause {
+        std::hint::spin_loop();
+    }
 }
 
 /// The blocks a thread holding [`GUARDS`] shared is changing the state of
@@ -1823,8 +1835,10 @@ impl Drop for Claims {
 /// shared lock; nanoseconds they waited for the lock; refreshes' guards
 /// done shared; blocks a refresh could not claim (left written); spins for
 /// claims; blocks rested longer for being hot; kernel askings left out for
-/// view memory; blocks found hot.
-static PORT6: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// view memory; blocks found hot; file reads' openings ([`writing`],
+/// [`kernel_writing`]) made with the guards shared and with them alone
+/// ([`kernel_quick`]).
+static PORT6: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 const P6_FAULTS: usize = 0;
 const P6_FAULT_WAIT_NS: usize = 1;
 const P6_GUARDS: usize = 2;
@@ -1833,6 +1847,8 @@ const P6_CLAIM_SPINS: usize = 4;
 const P6_RESTED_HOT: usize = 5;
 const P6_NOT_ASKED: usize = 6;
 const P6_HOT: usize = 7;
+const P6_FILE_QUICK: usize = 8;
+const P6_FILE_ALONE: usize = 9;
 
 fn port6_count(what: usize, n: u64) {
     PORT6[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -1847,7 +1863,8 @@ pub(crate) fn port_guard_line(frames: f64) {
     tracing::info!(
         "renderer port 6 (VEXPORT_PORT_GUARD=1) per frame: faults opened under the shared lock {:.1} ({:.2} ms waiting for it), \
          refreshes' guards done shared {:.1}, blocks left written for want of their claim {:.1}, spins for claims {:.0}; \
-         blocks found hot {:.1}, rests longer for it {:.1} (VEXPORT_GUARD_HOT); kernel askings left out for view memory {:.1}",
+         blocks found hot {:.1}, rests longer for it {:.1} (VEXPORT_GUARD_HOT); kernel askings left out for view memory {:.1}; \
+         file reads opened with the lock shared {:.1}, held alone {:.1} (VEXPORT_KERNEL_QUICK)",
         n[P6_FAULTS],
         n[P6_FAULT_WAIT_NS] / 1e6,
         n[P6_GUARDS],
@@ -1856,6 +1873,8 @@ pub(crate) fn port_guard_line(frames: f64) {
         n[P6_HOT],
         n[P6_RESTED_HOT],
         n[P6_NOT_ASKED],
+        n[P6_FILE_QUICK],
+        n[P6_FILE_ALONE],
     );
 }
 
@@ -2383,6 +2402,13 @@ fn tally(what: usize, n: u64) {
     ASKS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Of [`ASKS`], the nanoseconds all threads waited for the guards' lock, read without taking
+/// them (the slow frames' recorder, `crate::host`'s `spikes`; they go back to 0 with [`asks`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guard_wait_ns() -> u64 {
+    ASKS[7].load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`ASKS`], taken.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn asks() -> [u64; 13] {
@@ -2553,11 +2579,10 @@ struct Guards {
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
-    /// Blocks (first, past the last) the kernel writes now
-    /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
-    /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
-    /// left as they are by [`guard`], which reports them written.
-    kernel: Vec<(usize, usize)>,
+    /// Blocks (first, past the last) the runtime has unmapped in a change
+    /// not yet done ([`title_memory_unmapping`]); with those the kernel writes
+    /// now ([`KERNEL`]), not in the sets above, and left as they are by
+    /// [`guard`], which reports them written ([`Guards::left_alone`]).
     changing: Vec<(usize, usize)>,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
@@ -2621,8 +2646,11 @@ impl Opened {
 }
 
 impl Guards {
+    /// With the lock shared, asked again once the block's claim is held ([`protect_claimed`],
+    /// [`protect_alias`]): a kernel write registers its range holding the claims of its blocks
+    /// ([`kernel_writing`]).
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+        self.changing.iter().any(|&(first, last)| (first..last).contains(&block)) || KERNEL.contains(block)
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -2675,7 +2703,6 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     absent: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
-    kernel: Vec::new(),
     changing: Vec::new(),
     aliased: Blocks::new(),
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
@@ -2751,7 +2778,14 @@ pub(crate) fn alone_report(frames: f64) -> String {
             format!("{file}:{line} {:.2} ms in {:.1}", *ns as f64 / 1e6 / frames, *n as f64 / frames)
         })
         .collect();
-    format!("{:.2} ms a frame in all; {}", total as f64 / 1e6 / frames, top.join(", "))
+    let [quick, alone] = REMAPS_QUICK.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    format!(
+        "{:.2} ms a frame in all; {}; remaps without them held alone {:.1} a frame, with {:.1} (VEXPORT_REMAP_QUICK)",
+        total as f64 / 1e6 / frames,
+        top.join(", "),
+        quick as f64 / frames,
+        alone as f64 / frames
+    )
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -3182,7 +3216,13 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards();
+    // Vexport: shared. It only looks, and it is asked for each small fill (`VEXPORT_FILL_TITLE`, on in the
+    // launcher): taken alone, 1,000 to 2,300 times a frame (session play-1130-212320, `watch.rs` this line), each
+    // time making the title's write faults that take the guards shared queue behind it (a waiting writer goes
+    // first). What changes these blocks with the guards shared holds their claims, and makes a block
+    // protected before it is clean and opens it whole: a look between finds it not written, and the fill waits
+    // for its flights, as it would have a moment before.
+    let g = guards_shared();
     (at / BLOCK..=(at + len - 1) / BLOCK)
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
@@ -3384,11 +3424,20 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
 /// [`protect`] of `[from, to)` with the lock shared: of the blocks whose
 /// claims can be had now, each run, its other views' blocks only where their
 /// claims can be had too.
+///
+/// Whether a block is left alone was looked at before its claim was had: a
+/// kernel write that registered its range since, holding the range's claims
+/// ([`kernel_writing`] with [`kernel_quick`]), is seen by the look made here
+/// with the claim held, and such a block is left as it is.
 fn protect_claimed(g: &Guards, from: usize, to: usize) {
+    #[cfg(test)]
+    spin_for(CLAIM_PAUSE_IN_TEST.get());
     let mut claims = Claims::none();
     let mut start = None;
     for block in from..to {
-        if claims.try_one(block) {
+        // (A block claimed and then found left alone stays claimed until the
+        // end: `cover` finds it held, and `protect_alias` leaves it too.)
+        if claims.try_one(block) && !g.left_alone(block) {
             start.get_or_insert(block);
         } else if let Some(s) = start.take() {
             protect_run(g, s, block, &mut claims);
@@ -3650,6 +3699,14 @@ fn open(g: &Guards, start: usize, end: usize) -> usize {
 /// [`open`]; `given`: the blocks of the page's views, for a fault opening one
 /// block with the lock shared, which holds their claims ([`open_faulted`]).
 fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> usize {
+    open_views(g, start, end, |block| match given {
+        Some(given) => given.to_vec(),
+        None => crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect(),
+    })
+}
+
+/// [`open`], the blocks of an aliased block's page's views as `views_of` says.
+fn open_views(g: &Guards, start: usize, end: usize, views_of: impl Fn(usize) -> Vec<usize>) -> usize {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return 0;
@@ -3661,10 +3718,7 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
         let one = open_one_view();
         for block in aliased {
             g.aliased.remove(block);
-            let others: Vec<usize> = match given {
-                Some(given) => given.to_vec(),
-                None => crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect(),
-            };
+            let others: Vec<usize> = views_of(block);
             for other in others {
                 if one {
                     // Before the first can be written.
@@ -3790,8 +3844,15 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
-        let g = guards_timed();
-        let opened = open(&g, at, at.saturating_add(len));
+        let opened = if quick_file_read(at / BLOCK, last) {
+            port6_count(P6_FILE_QUICK, 1);
+            open_claimed(&guards_timed_shared(), at, at.saturating_add(len), || ())
+        } else {
+            if port_guard() {
+                port6_count(P6_FILE_ALONE, 1);
+            }
+            open(&guards_timed(), at, at.saturating_add(len))
+        };
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
@@ -3815,11 +3876,11 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
-        let mut g = guards_timed();
-        open(&g, at, at.saturating_add(len));
+    // Nothing known of them stands while they are left alone; and they are
+    // left alone from now on (before they are opened: with the lock shared,
+    // holding their claims, which a refresh that would guard one waits for).
+    let alone = |g: &Guards| {
         if len != 0 {
-            // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
             for block in absent {
                 g.absent.remove(block);
@@ -3827,8 +3888,20 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                     PUBLISHED.clear(block);
                 }
             }
-            g.kernel.push((first, last));
+            KERNEL.add((first, last));
         }
+    };
+    if quick_file_read(first, last) {
+        port6_count(P6_FILE_QUICK, 1);
+        let g = guards_timed_shared();
+        open_claimed(&g, at, at.saturating_add(len), || alone(&*g));
+    } else {
+        if port_guard() {
+            port6_count(P6_FILE_ALONE, 1);
+        }
+        let g = guards_timed();
+        open(&g, at, at.saturating_add(len));
+        alone(&*g);
     }
     crate::descriptor::host::remapped(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
@@ -3839,12 +3912,137 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
-        }
+        // (Its end needs no lock of the guards: from now on a refresh may
+        // guard the range again, and one that still finds it left alone
+        // leaves a block written, which it is told as.)
+        let _alone = if kernel_quick() { None } else { Some(guards()) };
+        KERNEL.remove((self.0, self.1));
     }
 }
+
+/// Vexport: whether a file read's destination is opened ([`writing`],
+/// [`kernel_writing`]) with the guards' lock shared and the claims of its
+/// blocks, as a write fault opens one ([`open_faulted`]), and the kernel's
+/// ranges are kept by a lock of their own ([`KERNEL`]) (renderer port #6
+/// only, and ranges of at most 1,024 blocks; `VEXPORT_KERNEL_QUICK=0`: the
+/// guards held alone, as before; A/B-able by that name).
+///
+/// In gameplay (the frame lines of the run before this, renderer port #6 on)
+/// faults opened under the shared lock 300 to 420 times a frame and waited
+/// 9.8 to 13.8 ms a frame for it, while the guards were held alone only
+/// 0.3 ms a frame in about 150 takes, the most of them by `writing` (0.12 ms
+/// in 17.6 a frame) and `kernel_writing` (0.11 ms in 13.8): each such take
+/// waits for the refreshes guarding under the shared lock, and every fault
+/// queues behind it meanwhile (a waiting writer goes first).
+///
+/// Why it is safe: what changes a block's state with the lock shared holds
+/// its claim ([`Claims`]), so the openings meet the faults and refreshes as
+/// two faults meet. The one look made before a claim is had is the refresh's
+/// whether a block is left alone ([`guard_shared`]); the kernel's range is
+/// registered holding the claims of all its blocks, and that is looked at
+/// again with the claim held ([`protect_claimed`], [`protect_alias`]): a
+/// refresh that claims a block after the registration sees it, one that
+/// claimed it before has guarded it before the opening, which opens it.
+/// `absent` and `held` are changed with the lock shared already, under the
+/// claims of the blocks ([`protect_here`] from [`protect_run`]), and read
+/// with them ([`publish`], [`untracked`]) or as a look whose answer stands for
+/// the moment it was made.
+fn kernel_quick() -> bool {
+    crate::toggled!("VEXPORT_KERNEL_QUICK")
+}
+
+/// Whether a file read's opening of blocks `[first, last)` is made without
+/// the guards held alone ([`kernel_quick`]).
+fn quick_file_read(first: usize, last: usize) -> bool {
+    // A long range is left to the guards held alone, as before: its claims
+    // would be many (`fread`'s length is saturated).
+    first < last && last - first <= 1024 && port_guard() && kernel_quick()
+}
+
+/// [`open`] of `[start, end)` with the guards shared: the claims of its
+/// blocks, and of every view of the pages of its aliased blocks, are waited
+/// for in order, and `first` is done holding them before the opening.
+fn open_claimed(g: &Guards, start: usize, end: usize, first: impl FnOnce()) -> usize {
+    let (from, to) = (start / BLOCK, end.div_ceil(BLOCK));
+    let mut first = Some(first);
+    let mut want: Vec<usize> = (from..to).collect();
+    loop {
+        let _claims = Claims::wait_for(&want);
+        // (The views as the table has them now, as `open` looks them up; a
+        // view mapped after this opens what is guarded of the page again,
+        // holding the lock alone: `views_mapped`.)
+        let views: BTreeMap<usize, Vec<usize>> = g
+            .aliased
+            .range(from..to)
+            .map(|block| {
+                let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect();
+                now.push(block);
+                now.sort_unstable();
+                now.dedup();
+                (block, now)
+            })
+            .collect();
+        let more = claims_wanted(&want, views.values().flatten().copied());
+        if more.len() != want.len() {
+            // Their claims too, in order: again.
+            want = more;
+            continue;
+        }
+        if let Some(first) = first.take() {
+            first();
+        }
+        return open_views(g, start, end, |block| views.get(&block).cloned().unwrap_or_default());
+    }
+}
+
+/// `want` (in order, each once) with `more`, in order and each once.
+fn claims_wanted(want: &[usize], more: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    let mut all = want.to_vec();
+    all.extend(more);
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// The ranges of blocks (first, past the last) the kernel writes now
+/// ([`kernel_writing`]): left alone by the refreshes ([`Guards::left_alone`]).
+/// Behind a lock of their own, so that a file read is registered with the
+/// guards' lock shared ([`kernel_quick`]).
+struct KernelRanges {
+    ranges: Mutex<Vec<(usize, usize)>>,
+    /// How many there are: none, nothing to lock for (asked for each block a
+    /// refresh would guard).
+    count: std::sync::atomic::AtomicUsize,
+}
+
+impl KernelRanges {
+    const fn new() -> KernelRanges {
+        KernelRanges { ranges: Mutex::new(Vec::new()), count: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    fn add(&self, range: (usize, usize)) {
+        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        ranges.push(range);
+        self.count.store(ranges.len(), Ordering::SeqCst);
+    }
+
+    /// One of them, as added.
+    fn remove(&self, range: (usize, usize)) {
+        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = ranges.iter().position(|&r| r == range) {
+            ranges.swap_remove(i);
+        }
+        self.count.store(ranges.len(), Ordering::SeqCst);
+    }
+
+    fn contains(&self, block: usize) -> bool {
+        self.count.load(Ordering::SeqCst) != 0
+            && self.ranges.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(first, last)| (first..last).contains(&block))
+    }
+}
+
+/// [`KernelRanges`].
+static KERNEL: KernelRanges = KernelRanges::new();
 
 /// What `VEXPORT_PAGE_WRITES` asks to be done with a write the guards do
 /// not see once its bytes are there ([`title_memory_written`]), as bits:
@@ -4465,7 +4663,62 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // Vexport: nothing the guards keep in the range, nothing to do under the guards held alone (`untracked`).
+    if untracked(at, len) {
+        title_memory_changed_outside(at, len);
+        REMAPS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    REMAPS_QUICK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+}
+
+/// What [`title_memory_changed`] tells the rest of the runtime, apart from the guards.
+fn title_memory_changed_outside(at: usize, len: usize) {
+    // A placed texture there arrives, goes or changes with no descriptor
+    // written.
+    crate::descriptor::host::remapped(at, len);
+    // The views the runtime told us of there are no longer what it shows.
+    crate::inplace::views_gone(at, len);
+    // And nothing stays in place over it.
+    crate::inplace::title_memory_freeing(at, len);
+}
+
+/// Remaps answered without the guards held alone ([`untracked`]), and those that took them.
+pub(crate) static REMAPS_QUICK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Vexport: whether the guards keep nothing of blocks `[at, at + len)`: none protected, clean, absent, held,
+/// aliased or foreign (renderer port #6 only; `VEXPORT_REMAP_QUICK=0`: never, as before). Then
+/// [`title_memory_changed`] would clear nothing and [`open`] would open nothing, so a remap of such a range needs
+/// the guards held alone for nothing. It took them some 500 to 900 times a frame (session play-1130-203618,
+/// `watch.rs` `title_memory_remapped`), and while one waits for them, the title's write faults that take them
+/// shared queue behind it: in the frames that dropped, faults waited 9 to 16 ms a frame for the shared hold
+/// against about 1 at other times, while the guards were held alone for only 1 to 2 ms a frame in all.
+///
+/// Looked at with the guards shared and the claims of the range's blocks, as a fault opening a block holds
+/// them ([`open_faulted`]): with port #6, what changes a block's state with the guards shared holds that block's
+/// claim (`protect_claimed`, `cover` and `protect_alias` with claims, `unguard` from a fault), and the rest
+/// (`foreign`, `absent`, `held`, and every change without claims) takes the guards alone. So nothing changes
+/// these blocks while they are looked at; what changes them after does so after the remap, as it could before.
+fn untracked(at: usize, len: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VEXPORT_REMAP_QUICK").is_none_or(|v| v != "0")) || !port_guard() {
+        return false;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    // A long range is left to the guards held alone, as before: its claims would be many.
+    if first >= last || last - first > 1024 {
+        return false;
+    }
+    let g = guards_timed_shared();
+    let blocks: Vec<usize> = (first..last).collect();
+    let _claims = Claims::wait_for(&blocks);
+    g.protected.range(first..last).next().is_none()
+        && g.clean.range(first..last).next().is_none()
+        && g.absent.range(first..last).next().is_none()
+        && g.held.range(first..last).next().is_none()
+        && g.aliased.range(first..last).next().is_none()
+        && g.foreign.range(first..last).next().is_none()
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4571,13 +4824,7 @@ fn forget_views(first: usize, last: usize) {
 /// block of the range known unmapped.
 #[track_caller]
 fn title_memory_changed(at: usize, len: usize) -> Alone {
-    // A placed texture there arrives, goes or changes with no descriptor
-    // written.
-    crate::descriptor::host::remapped(at, len);
-    // The views the runtime told us of there are no longer what it shows.
-    crate::inplace::views_gone(at, len);
-    // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
+    title_memory_changed_outside(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
@@ -5240,6 +5487,135 @@ mod tests {
         title_memory_unmapping(at, 2 * BLOCK);
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(view) };
+    }
+
+    /// The same with renderer port #6: the kernel's range opened and
+    /// registered with the guards shared (`VEXPORT_KERNEL_QUICK`).
+    #[test]
+    fn a_refresh_leaves_open_what_the_kernel_is_writing_with_the_guards_shared() {
+        PORT_GUARD_IN_TEST.set(true);
+        let before = PORT6[P6_FILE_QUICK].load(std::sync::atomic::Ordering::Relaxed);
+        a_refresh_leaves_open_what_the_kernel_is_writing();
+        assert!(PORT6[P6_FILE_QUICK].load(std::sync::atomic::Ordering::Relaxed) > before || !kernel_quick());
+    }
+
+    /// [`what_is_left_alone_is_no_known_hole`] with renderer port #6.
+    #[test]
+    fn what_is_left_alone_is_no_known_hole_with_the_guards_shared() {
+        PORT_GUARD_IN_TEST.set(true);
+        what_is_left_alone_is_no_known_hole();
+    }
+
+    /// [`what_the_kernel_writes_through_is_not_guarded_for_another_view`] with
+    /// renderer port #6: the other view's block is claimed and opened too.
+    #[test]
+    fn what_the_kernel_writes_through_is_not_guarded_for_another_view_with_the_guards_shared() {
+        PORT_GUARD_IN_TEST.set(true);
+        what_the_kernel_writes_through_is_not_guarded_for_another_view();
+    }
+
+    /// Kernel reads into a view, each registered with the guards shared,
+    /// while other threads refresh the view with the guards shared (renderer
+    /// port #6) and write it through a second view: no read is cut short (a
+    /// refresh that looked before the registration and claimed the block
+    /// after it would make the block read-only under the kernel's write: the
+    /// refreshes here wait between the two), and every write is told.
+    #[test]
+    fn kernel_reads_with_the_guards_shared_are_never_guarded_under() {
+        use std::io::{Read, Seek, Write};
+        const SIZE: usize = 4 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..3 {
+                let stop = &stop;
+                s.spawn(move || {
+                    PORT_GUARD_IN_TEST.set(true);
+                    CLAIM_PAUSE_IN_TEST.set(std::time::Duration::from_micros(200));
+                    let mut n = 0usize;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let at = if (n + t) % 2 == 0 { one } else { two };
+                        assert!(guard(at, at + SIZE).is_some());
+                        if n % 3 == t {
+                            // SAFETY: a word of the view's last block, which
+                            // no read writes; opened by the handler.
+                            unsafe { ((two + 3 * BLOCK + 8 * t) as *mut u64).write_volatile(n as u64) };
+                        }
+                        n += 1;
+                    }
+                });
+            }
+            let reader = |t: usize| {
+                move || {
+                    PORT_GUARD_IN_TEST.set(true);
+                    let mut file = tempfile::tempfile().unwrap();
+                    let bytes: Vec<u8> = (0..BLOCK as u32 + 4096).map(|i| (i * 7 + t as u32) as u8).collect();
+                    file.write_all(&bytes).unwrap();
+                    for round in 0..300usize {
+                        // Within the first three blocks, across a block's end
+                        // at times; each thread its own half of each block.
+                        let block = round % 3;
+                        let len = if round % 4 == 0 { BLOCK / 2 + 4096 } else { 4096 };
+                        let into = (one + block * BLOCK + t * (BLOCK / 2)).min(one + 3 * BLOCK - len);
+                        file.rewind().unwrap();
+                        let writing = kernel_writing(into, len);
+                        // (A refresh that looked before the registration
+                        // claims meanwhile.)
+                        spin_for(std::time::Duration::from_micros(300));
+                        // SAFETY: bytes of our view; the threads' ranges of a
+                        // round may meet, and what lands there is not read.
+                        let landed = unsafe { std::slice::from_raw_parts_mut(into as *mut u8, len) };
+                        let read = file.read(landed);
+                        assert!(read.as_ref().is_ok_and(|&n| n == len), "round {round}: the kernel's read was cut short: {read:?}");
+                        drop(writing);
+                    }
+                }
+            };
+            let readers = [s.spawn(reader(0)), s.spawn(reader(1))];
+            // (A reader that failed ends the refreshes too.)
+            let read = readers.map(|r| r.join());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for r in read {
+                if let Err(e) = r {
+                    std::panic::resume_unwind(e);
+                }
+            }
+        });
+        // Written through the second view, asked about at the first: told.
+        let (before, _) = writes(one, one + SIZE, true).expect("a view");
+        // SAFETY: as above.
+        unsafe { ((two + 3 * BLOCK) as *mut u64).write_volatile(7) };
+        let (_, told) = writes(one, one + SIZE, true).expect("a view");
+        assert!(told.iter().any(|w| w.0 == (one + 3 * BLOCK) / PAGE && w.1 > before), "{told:?} after {before}");
+        assert!(!KERNEL.contains(one / BLOCK) && !KERNEL.contains(two / BLOCK));
+        drop_views(section, &[one, two], SIZE);
+    }
+
+    /// The kernel's ranges: each registration stands until it is ended, the
+    /// same range twice included.
+    #[test]
+    fn kernel_ranges_stand_until_each_is_ended() {
+        let k = KernelRanges::new();
+        assert!(!k.contains(5));
+        k.add((4, 8));
+        k.add((6, 10));
+        k.add((4, 8));
+        assert!(k.contains(4) && k.contains(7) && k.contains(9) && !k.contains(10) && !k.contains(3));
+        k.remove((4, 8));
+        assert!(k.contains(4), "the same range, registered twice");
+        k.remove((4, 8));
+        assert!(!k.contains(4) && k.contains(6));
+        k.remove((1, 2));
+        assert!(k.contains(9));
+        k.remove((6, 10));
+        assert!(!k.contains(6) && k.count.load(Ordering::SeqCst) == 0);
+    }
+
+    /// The claims a file read waits for: in order, each once.
+    #[test]
+    fn claims_wanted_are_in_order_and_once() {
+        assert_eq!(claims_wanted(&[3, 4, 5], [9, 4, 1, 9]), vec![1, 3, 4, 5, 9]);
+        assert_eq!(claims_wanted(&[3, 4], []), vec![3, 4]);
     }
 
     /// A hole the kernel is to write is no known hole meanwhile, nor is one

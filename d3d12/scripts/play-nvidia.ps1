@@ -67,6 +67,14 @@
 #                  them in a run before (the first run of all knows none). What it risks: NVIDIA's shader cache for
 #                  the game is 4 GB unless raised, and a full one keeps nothing new (the warning below says so):
 #                  set "Shader Cache Size" to Unlimited in the NVIDIA Control Panel first.
+#                  The default since 2026-12-01 (the switch is kept; -WarmUsed for the earlier default, only those
+#                  earlier runs drew with): driving fast into parts of the map never drawn before had the game make
+#                  pipelines as it ran ("SHADERS COMPILING" in the corner, frames waiting), as 5,536 of the 88,781
+#                  known were made before the start. Those earlier runs drew with come first; all of them took about
+#                  25 minutes the first time on a Ryzen 7 9800X3D, and a start after makes only the new ones.
+# -WarmUsed        only the pipelines earlier runs drew with (the default before 2026-12-01: a faster first start).
+# -WarmOnly        precompile as above, then stop without starting the game (what is made is kept, so it can be
+#                  stopped and run again).
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Vexport\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Vexport\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
@@ -100,6 +108,8 @@ param(
     [string]$StreamlineDir,
     [switch]$NoPrecompile,
     [switch]$WarmAll,
+    [switch]$WarmUsed,
+    [switch]$WarmOnly,
     [switch]$InPlaceHeap,
     [switch]$Log,
     [switch]$Capture,
@@ -781,7 +791,7 @@ if (-not $NoPrecompile) {
         Write-Host 'Precompiling shaders (minutes the first time, seconds after; -NoPrecompile skips it) ...'
         & $vexport shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
             ForEach-Object { Write-Host "  $_" }
-        Write-Host $(if ($WarmAll) { 'Precompiling every pipeline the title has created in earlier runs (-WarmAll) ...' } else { 'Precompiling the pipelines earlier runs drew with ...' })
+        Write-Host $(if ($WarmUsed) { 'Precompiling the pipelines earlier runs drew with (-WarmUsed) ...' } else { 'Precompiling every pipeline the title has created in earlier runs (those drawn with first; only new ones after the first time; -WarmUsed: only those) ...' })
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
         # (4 GB unless raised). A full one keeps nothing new: every start then compiles in the game again, at a
         # frame every few seconds and with draws missing (2026-11-27, twice in a day of translator changes).
@@ -800,7 +810,8 @@ if (-not $NoPrecompile) {
         }
         $pipelineDir = if ($cacheRoot) { Join-Path $cacheRoot 'pipelines' } else { $null }
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
-        $warmArgs = if ($WarmAll) { @('warm') } else { @('warm', '--used') }
+        # (In @(...): a lone 'warm' out of an if is a string, which splatting passes letter by letter.)
+        $warmArgs = @(if ($WarmUsed) { 'warm', '--used' } else { 'warm' })
         if ($dxNoted -and (Test-Path $dxNoted)) {
             $gone = @(Get-Content $dxNoted | Where-Object { $_ -and -not (Test-Path (Join-Path $dxCache $_)) })
             if ($gone.Count) {
@@ -826,6 +837,10 @@ if (-not $NoPrecompile) {
         if ($null -eq $logWas) { Remove-Item Env:VEXPORT_LOG -ErrorAction SilentlyContinue } else { $env:VEXPORT_LOG = $logWas }
         Pop-Location
     }
+}
+if ($WarmOnly) {
+    Write-Host $(if ($NoPrecompile) { '-WarmOnly with -NoPrecompile: nothing to do.' } else { 'Precompiled (-WarmOnly): the game was not started.' })
+    return
 }
 $stamp = Get-Date -Format 'MMdd-HHmmss'
 if ($Capture) {
