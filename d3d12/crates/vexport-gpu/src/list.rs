@@ -2419,6 +2419,87 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FRAME_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Draws recorded since the last present ([`frame_presented`]).
+static FRAME_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the world is on screen: frames of thousands of draws (5,000 to 7,000 in sessions of 2026-11-30),
+/// where loading screens and menus have a handful to some 900. Decided over whole frames, between two presents,
+/// with a lag each way ([`WorldFrames`]): read in the middle of a frame (the first way, by the draws recorded so
+/// far) it went back and forth, and so did the smaller interface (2026-12-01: "glitching" between its two sizes).
+pub(crate) fn world_on_screen() -> bool {
+    WORLD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WORLD_FRAMES: std::sync::Mutex<WorldFrames> = std::sync::Mutex::new(WorldFrames { many: 0, few: 0, world: false });
+
+/// Frames in a row with many draws, frames in a row with few, and what that says.
+#[derive(Clone, Copy, Debug, Default)]
+struct WorldFrames {
+    many: u32,
+    few: u32,
+    world: bool,
+}
+
+impl WorldFrames {
+    /// Draws a frame has when the world is on screen.
+    const DRAWS: u64 = 1000;
+    /// Frames in a row it takes to say the world is on screen, and to say it is gone (half a second).
+    const ON: u32 = 3;
+    const OFF: u32 = 30;
+
+    fn step(&mut self, draws: u64) -> bool {
+        if draws >= Self::DRAWS {
+            self.many = self.many.saturating_add(1);
+            self.few = 0;
+        } else {
+            self.few = self.few.saturating_add(1);
+            self.many = 0;
+        }
+        if self.many >= Self::ON {
+            self.world = true;
+        } else if self.few >= Self::OFF {
+            self.world = false;
+        }
+        self.world
+    }
+}
+
+/// A frame was presented: its draws say whether the world is on screen, and the next one's are counted from here.
+pub(crate) fn frame_presented() {
+    let draws = FRAME_DRAWS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let world = WORLD_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).step(draws);
+    WORLD.store(world, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod world_frame_tests {
+    use super::WorldFrames;
+
+    /// One light frame in the world, or one heavy frame on a loading screen, changes nothing.
+    #[test]
+    fn the_world_is_said_over_frames_not_one() {
+        let mut w = WorldFrames::default();
+        assert!(!w.step(12));
+        assert!(!w.step(6000));
+        assert!(!w.step(6000));
+        assert!(w.step(6000), "the third frame of the world in a row");
+        // Frames of the world counted short (a present between the lists of one frame): still the world.
+        for draws in [400, 6500, 0, 7000, 900, 6000] {
+            assert!(w.step(draws), "{draws}");
+        }
+        // A loading screen: the world after half a second, then gone.
+        for i in 1..WorldFrames::OFF {
+            assert!(w.step(20), "frame {i}");
+        }
+        assert!(!w.step(20));
+        // A heavy frame on it is not the world.
+        assert!(!w.step(5000));
+        assert!(!w.step(20));
+    }
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and

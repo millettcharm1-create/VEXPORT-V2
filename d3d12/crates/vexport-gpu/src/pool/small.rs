@@ -34,7 +34,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 #[cfg(feature = "diagnostics")]
 use super::lock;
-use super::{BLOCK, Piece, Pool, now};
+use super::{Piece, Pool, now};
 
 /// Buffers in the upload heap (write-combined for the CPU).
 pub(crate) const UPLOAD: usize = 0;
@@ -43,6 +43,13 @@ pub(crate) const SHARED: usize = 1;
 
 /// The largest buffer placed in a block.
 pub(crate) const MOST: u64 = 4 << 20;
+/// The bytes of a block of small buffers: 16 MiB, not the 64 MiB of the texture pool's blocks. A block goes back
+/// only once none of its pieces is held, and a few long-lived buffers spread over many blocks held them all: in
+/// session play-1130-165459 the shared buffers' blocks took 2,368 to 2,880 MB of the PC's memory while their buffers
+/// held 953 to 1,125 MB (2,571 MB at the world's loading, given back later but not the blocks), with the PC under
+/// memory pressure in 428 of 492 looks. Smaller blocks empty sooner and go back. A buffer is still at most
+/// [`MOST`], a quarter of a block.
+pub(crate) const BLOCK_SMALL: u64 = 16 << 20;
 /// Empty blocks of each kind kept while there is room.
 pub(crate) const KEPT: usize = 2;
 /// Where buffers lie in a block: whole 64 KiB, as a buffer of its own takes.
@@ -77,7 +84,7 @@ pub(crate) struct Small {
 
 impl Small {
     const fn new(kind: usize) -> Small {
-        Small { kind, pool: Mutex::new(Pool::new(KEPT)), back: Mutex::new(Vec::new()), held: AtomicU64::new(0) }
+        Small { kind, pool: Mutex::new(Pool::with_block(KEPT, BLOCK_SMALL)), back: Mutex::new(Vec::new()), held: AtomicU64::new(0) }
     }
 
     /// The pool, with the pieces that came back free again.
@@ -205,7 +212,7 @@ fn block(device: &ID3D12Device, kind: usize) -> Option<ID3D12Heap> {
         return None;
     }
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: BLOCK,
+        SizeInBytes: BLOCK_SMALL,
         Properties: properties(kind),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
@@ -322,7 +329,7 @@ pub(crate) fn room(tick: u64, limit: usize) {
 /// MiB of their pieces buffers hold.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 4] {
-    let blocks = |s: &'static Small| lock(&s.pool).blocks() as u64 * (BLOCK >> 20);
+    let blocks = |s: &'static Small| lock(&s.pool).blocks() as u64 * (BLOCK_SMALL >> 20);
     [blocks(&SMALL[UPLOAD]), blocks(&SMALL[SHARED]), SMALL[UPLOAD].held.load(Ordering::Relaxed) >> 20, SMALL[SHARED].held.load(Ordering::Relaxed) >> 20]
 }
 

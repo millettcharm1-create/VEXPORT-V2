@@ -977,12 +977,21 @@ fn log_memory() {
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
+    // Vexport: how the journal's checks were answered (`watch::REGION_MAX`, VEXPORT_REGION_SUMMARY).
+    let [by_regions_only, walked] = crate::watch::REGION_ANSWERS.each_ref().map(|n| n.swap(0, Relaxed));
+    tracing::info!(
+        "what changed in title memory, since the last line: {by_regions_only} checks answered by the regions of 2 MiB \n         alone, {walked} that walked the regions written since (VEXPORT_REGION_SUMMARY=0: every note walked)"
+    );
+    let [inside, same_start] = crate::shadow::window_nesting();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
+         memory that is in more than one window, and is copied once for each); {:.0} MB of them in \
+         windows that lie wholly inside a larger one, {:.0} MB of those beginning where it begins \
+         (they could share its buffer); host lists never reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
+        mb(inside),
+        mb(same_start),
         lists[3],
     );
 }
@@ -1193,6 +1202,8 @@ fn page_faults() -> u64 {
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
 pub(crate) fn log(frames: f64) {
+    // Vexport: who held the guards alone, and how long (`watch::Alone`).
+    tracing::info!("the guards held alone, per frame: {} (watch.rs Alone)", crate::watch::alone_report(frames));
     let counted = taken(C::Frames as usize);
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);

@@ -1270,6 +1270,8 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Vexport: whether the GPU has memory of its own, before any copy is placed (`crate::placement`).
+        crate::placement::note(&device);
         // Before anything is made with it (`VEXPORT_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -12857,6 +12859,8 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        // Vexport: the next frame's draws are counted from here (`crate::draw`'s smaller interface, in the world only).
+        crate::list::frame_presented();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         // Leonida: whether the title presents the interface on a plane of its own (what frame generation could be

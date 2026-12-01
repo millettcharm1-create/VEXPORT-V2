@@ -269,10 +269,18 @@ struct Seat {
     vehicle: Option<usize>,
     closest: Option<f32>,
     left: bool,
+    /// Measurements in a row that found the ped past the line ([`Seat::AWAY_READS`]).
+    away: u32,
 }
 
 impl Seat {
     const LEFT: f32 = 1.5;
+    /// Measurements in a row (one each 64 ms, about half a second) past the line before the ped counts as out of
+    /// the vehicle. One alone came wrong while driving: session play-1130-195826 read the car 32.0 m from the ped,
+    /// then 0.5 m 60 ms later, 16 times in a drive (a position read while the title moves it); each time the
+    /// keyboard's layout went to the on-foot one and back, and W, held, counted for neither until pressed again
+    /// ("when I hold down W it sometimes stops driving ... till I spam W").
+    const AWAY_READS: u32 = 8;
 
     fn on() -> bool {
         std::env::var_os("VEXPORT_KBM_SEAT").is_none_or(|v| v != "0")
@@ -289,7 +297,12 @@ impl Seat {
         if let Some(d) = apart.filter(|d| d.is_finite()) {
             let closest = self.closest.map_or(d, |c| c.min(d));
             self.closest = Some(closest);
-            self.left = d > closest + Self::LEFT;
+            if d > closest + Self::LEFT {
+                self.away = self.away.saturating_add(1);
+            } else {
+                self.away = 0;
+            }
+            self.left = self.away >= Self::AWAY_READS;
         }
         if self.left { PlayerContext::OnFoot } else { read }
     }
@@ -823,6 +836,24 @@ mod tests {
     /// The global still names the car after the ped got out: on foot once the ped is away from its seat, in the
     /// car again when it is back, and a new car starts over.
     #[test]
+    fn a_wrong_distance_now_and_then_while_driving_keeps_the_driving_keys() {
+        let mut seat = Seat::default();
+        let car = Some(0x1_0000_0000);
+        assert_eq!(seat.step(CAR, car, Some(0.4)), CAR);
+        // As in session play-1130-195826: 32.0 m read once, then 0.5 m again, over and over.
+        for _ in 0..20 {
+            assert_eq!(seat.step(CAR, car, Some(32.0)), CAR);
+            assert_eq!(seat.step(CAR, car, Some(0.5)), CAR);
+            assert_eq!(seat.step(CAR, car, None), CAR);
+        }
+        // Even a few wrong ones in a row.
+        for _ in 0..Seat::AWAY_READS - 1 {
+            assert_eq!(seat.step(CAR, car, Some(32.0)), CAR);
+        }
+        assert_eq!(seat.step(CAR, car, Some(0.5)), CAR);
+    }
+
+    #[test]
     fn the_last_vehicle_counts_only_while_the_ped_sits_in_it() {
         let mut seat = Seat::default();
         let car = Some(0x1_0000_0000);
@@ -832,8 +863,11 @@ mod tests {
         }
         // Reads between measurements keep what the last one said.
         assert_eq!(seat.step(CAR, car, None), CAR);
-        // Out at the door, then walking off.
+        // Out at the door, then walking off: on foot once it stays past the line for half a second of measurements.
         assert_eq!(seat.step(CAR, car, Some(1.9)), CAR);
+        for i in 1..Seat::AWAY_READS {
+            assert_eq!(seat.step(CAR, car, Some(2.4)), CAR, "measurement {i} past the line");
+        }
         assert_eq!(seat.step(CAR, car, Some(2.4)), FOOT);
         assert_eq!(seat.step(CAR, car, None), FOOT);
         assert_eq!(seat.step(CAR, car, Some(40.0)), FOOT);

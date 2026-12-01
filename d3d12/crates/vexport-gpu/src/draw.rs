@@ -4846,11 +4846,47 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
+            // Vexport: the interface composite into a smaller viewport (`VEXPORT_UI_SCALE`), the title's put back after.
+            let draw_title = || {
+                // SAFETY: an open list with everything set.
+                unsafe { list.list.DrawInstanced(count, instances, from, first_instance) }
             };
+            match self.interface_scale(vertices == 3 && instances == 1) {
+                // Laid out by the empty space between its parts (`crate::ui_scale`), the title's state put back
+                // after; drawn as it is if those passes cannot be made.
+                Some((scale, Anchor::Gaps)) => {
+                    let size = self
+                        .targets
+                        .first()
+                        .and_then(|&t| crate::resource::host_resource(t as This))
+                        // SAFETY: a live texture.
+                        .map(|t| unsafe { t.GetDesc() })
+                        .map(|d| [d.Width as u32, d.Height]);
+                    let format = DXGI_FORMAT(self.target_formats[0] as i32);
+                    let done = size.is_some_and(|size| {
+                        crate::ui_scale::scaled(list, size, format, scale, &draw_title, &mut || self.replay(list))
+                    });
+                    if done {
+                        self.replay(list);
+                    } else {
+                        draw_title();
+                    }
+                }
+                // Once a piece, each in its own viewport and scissor; the title's put back after.
+                Some((scale, anchor)) => {
+                    let own = self.viewports[0];
+                    let pieces =
+                        interface_pieces(own, self.scissors.first().copied(), scale, anchor == Anchor::Corners);
+                    for (viewport, rect) in &pieces {
+                        viewports(list, std::slice::from_ref(viewport));
+                        scissors(list, std::slice::from_ref(rect));
+                        draw_title();
+                    }
+                    viewports(list, &self.viewports);
+                    scissors(list, &self.scissors);
+                }
+                None => draw_title(),
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4860,6 +4896,40 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Vexport: whether this draw is the title's interface composite (`crate::fg`'s, one triangle that blends the
+    /// interface over the finished frame) and `VEXPORT_UI_SCALE` asks for a smaller interface now: the scale and
+    /// the way ([`ui_anchor`]). `None` for any other draw.
+    fn interface_scale(&self, triangle: bool) -> Option<(f32, Anchor)> {
+        let scale = ui_scale()?;
+        if !triangle || self.depth != 0 || self.targets.len() != 1 {
+            return None;
+        }
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if p.compute || p.mesh {
+            return None;
+        }
+        let hashes: Vec<&str> = p.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+        if !crate::fg::is_interface_composite(true, &hashes) {
+            return None;
+        }
+        // In the world only (`crate::list::world_on_screen`): a loading screen or a menu is the interface too,
+        // a full-screen picture of it, and came out smaller with black around it (2026-12-01).
+        if !crate::list::world_on_screen() {
+            return None;
+        }
+        self.viewports.first()?;
+        let anchor = ui_anchor();
+        once!(
+            "the interface is drawn smaller (VEXPORT_UI_SCALE), {}",
+            match anchor {
+                Anchor::Gaps => "each part kept by its own edge, the room taken from the empty space between them",
+                Anchor::Corners => "each part toward its own corner or edge, in nine pieces",
+                Anchor::Middle => "about the middle of the picture",
+            }
+        );
+        Some((scale, anchor))
     }
 
     /// Leonida: while frame generation makes frames (`crate::fg::hudless_wanted`), before a draw into
@@ -6567,6 +6637,186 @@ fn describe(view: Option<&View>) -> String {
         }
         Some(v) => format!("{v:?}").chars().take(60).collect(),
     }
+}
+
+/// Vexport: `VEXPORT_UI_SCALE` (0.5 to below 1): the title's interface is drawn at that share of its size, about
+/// the middle of the picture. Asked for on 2026-12-01 at a 1920x1080 output, where the HUD, the minimap and the
+/// vehicle's name card covered much of the picture; the title's own UI resolution (its settings file) changed
+/// nothing at 1440x810 nor at 1280x720 (sessions play-1130-153144 and after). The title lays its interface over
+/// the finished frame with one full-screen triangle (`crate::fg::INTERFACE_COMPOSITE`); that triangle is drawn
+/// into a smaller viewport, so the interface shrinks and moves in toward the middle while the world stays as it
+/// is. Assumes the composite reads the interface by the coordinates its triangle carries, not by pixel position
+/// (in that case it would be cut instead of shrunk). In the world only: loading screens and menus stay whole.
+/// The loading screen shrank whole with it (2026-12-01): it reads by the coordinates, as assumed.
+fn ui_scale() -> Option<f32> {
+    static SCALE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| ui_scale_of(std::env::var("VEXPORT_UI_SCALE").ok().as_deref()))
+}
+
+/// [`ui_scale`] for the setting's value.
+fn ui_scale_of(value: Option<&str>) -> Option<f32> {
+    let scale = value?.trim().parse::<f32>().ok()?;
+    (0.5..1.0).contains(&scale).then_some(scale)
+}
+
+/// `viewport` shrunk by `scale` about its centre, depths as they are.
+fn shrunk_viewport(viewport: D3D12_VIEWPORT, scale: f32) -> D3D12_VIEWPORT {
+    let (width, height) = (viewport.Width * scale, viewport.Height * scale);
+    D3D12_VIEWPORT {
+        TopLeftX: viewport.TopLeftX + (viewport.Width - width) / 2.0,
+        TopLeftY: viewport.TopLeftY + (viewport.Height - height) / 2.0,
+        Width: width,
+        Height: height,
+        ..viewport
+    }
+}
+
+#[cfg(test)]
+mod interface_scale_tests {
+    use super::{D3D12_VIEWPORT, shrunk_viewport, ui_scale_of};
+
+    /// Each part keeps its corner: a point of the interface lands where its piece's viewport puts it, and the
+    /// pieces do not overlap.
+    #[test]
+    fn each_part_of_the_interface_shrinks_toward_its_own_corner() {
+        use super::{RECT, interface_pieces};
+        let full = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 1920.0, Height: 1080.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let pieces = interface_pieces(full, None, 0.75, true);
+        assert_eq!(pieces.len(), 9);
+        // Where a point of the interface at (x, y) is drawn, and by which piece.
+        let land = |x: f32, y: f32| {
+            pieces
+                .iter()
+                .map(|(v, r)| (v.TopLeftX + x * v.Width / 1920.0, v.TopLeftY + y * v.Height / 1080.0, r))
+                .find(|&(lx, ly, r)| (r.left as f32) <= lx && lx < r.right as f32 && (r.top as f32) <= ly && ly < r.bottom as f32)
+                .map(|(lx, ly, _)| (lx.round(), ly.round()))
+        };
+        // The minimap's bottom-left corner stays by the picture's bottom-left corner.
+        assert_eq!(land(65.0, 980.0), Some((49.0, 1005.0)));
+        // The money's top-right stays by the top-right corner.
+        assert_eq!(land(1860.0, 75.0), Some((1875.0, 56.0)));
+        // The bars at the top left.
+        assert_eq!(land(130.0, 80.0), Some((98.0, 60.0)));
+        // A notice at the right, beside the middle: toward the right edge, its height about the middle.
+        assert_eq!(land(1840.0, 560.0), Some((1860.0, 555.0)));
+        // The middle stays the middle.
+        assert_eq!(land(960.0, 540.0), Some((960.0, 540.0)));
+        // No two pieces overlap.
+        for (i, (_, a)) in pieces.iter().enumerate() {
+            for (_, b) in &pieces[i + 1..] {
+                let apart = a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+                assert!(apart, "{a:?} {b:?}");
+            }
+        }
+        // The title's own scissor still cuts every piece.
+        let cut = RECT { left: 0, top: 0, right: 1000, bottom: 1080 };
+        assert!(interface_pieces(full, Some(cut), 0.75, true).iter().all(|(_, r)| r.right <= 1000));
+        // `middle`: one piece, about the middle.
+        let one = interface_pieces(full, None, 0.75, false);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].0.TopLeftX, one[0].0.TopLeftY), (240.0, 135.0));
+    }
+
+
+    #[test]
+    fn the_interface_viewport_shrinks_about_the_middle() {
+        let full = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 1920.0, Height: 1080.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let v = shrunk_viewport(full, 0.75);
+        assert_eq!((v.TopLeftX, v.TopLeftY, v.Width, v.Height), (240.0, 135.0, 1440.0, 810.0));
+        assert_eq!((v.MinDepth, v.MaxDepth), (0.0, 1.0));
+        // A viewport that does not start at the corner keeps its own middle.
+        let offset = D3D12_VIEWPORT { TopLeftX: 100.0, TopLeftY: 50.0, Width: 1000.0, Height: 500.0, ..full };
+        let v = shrunk_viewport(offset, 0.5);
+        assert_eq!((v.TopLeftX, v.TopLeftY, v.Width, v.Height), (350.0, 175.0, 500.0, 250.0));
+    }
+
+    #[test]
+    fn the_setting_reads_between_a_half_and_one() {
+        assert_eq!(ui_scale_of(Some("0.75")), Some(0.75));
+        assert_eq!(ui_scale_of(Some(" 0.5 ")), Some(0.5));
+        for off in [None, Some(""), Some("1"), Some("1.2"), Some("0.4"), Some("big")] {
+            assert_eq!(ui_scale_of(off), None, "{off:?}");
+        }
+    }
+}
+
+/// How the smaller interface is laid out (`VEXPORT_UI_ANCHOR`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Anchor {
+    /// The default: each part kept by its own edge, the room taken from the empty space between the parts
+    /// (`crate::ui_scale`), so nothing is cut.
+    Gaps,
+    /// `corners`: in nine pieces, each toward its own corner or edge ([`interface_pieces`]). A box across a line
+    /// between pieces is cut apart (a loading tip, 2026-12-01).
+    Corners,
+    /// `middle`: whole, about the middle of the picture. The minimap and the bars came away from their corners
+    /// (the first way, 2026-12-01: "the ui is in the wrong position").
+    Middle,
+}
+
+fn ui_anchor() -> Anchor {
+    static ANCHOR: std::sync::OnceLock<Anchor> = std::sync::OnceLock::new();
+    *ANCHOR.get_or_init(|| match std::env::var("VEXPORT_UI_ANCHOR").as_deref().map(str::trim) {
+        Ok("middle") => Anchor::Middle,
+        Ok("corners") => Anchor::Corners,
+        _ => Anchor::Gaps,
+    })
+}
+
+/// Where the interface is cut into pieces, as shares of the picture's width and height, and the point each piece
+/// shrinks toward (0: the left or top edge, 0.5: the middle, 1: the right or bottom edge). Set by where the title's
+/// interface lies at 1920x1080 (screenshots of 2026-12-01), so that none of it is cut: the bars and the money at
+/// the top (above 0.35 of the height), the vehicle's name card and the notices beside the middle (0.35 to 0.61),
+/// the minimap and its icons at the bottom left (left of 0.37 of the width), the notices at the right from 0.68.
+/// shortcut: something wide in the middle (a weapon wheel) that reaches past 0.37 or 0.68 is cut at the line,
+/// its outer part drawn nearer its own edge. `VEXPORT_UI_ANCHOR=middle` shrinks the whole about the middle.
+const UI_COLUMNS: [f32; 4] = [0.0, 0.37, 0.68, 1.0];
+const UI_ROWS: [f32; 4] = [0.0, 0.35, 0.61, 1.0];
+const UI_TOWARD: [f32; 3] = [0.0, 0.5, 1.0];
+
+/// The pieces the interface composite is drawn in, each a viewport (the title's `own`, shrunk by `scale` toward
+/// the piece's point) and the scissor that keeps the piece to its own part (within the title's `scissor`).
+/// `anchored` false: one piece, shrunk about the middle.
+fn interface_pieces(
+    own: D3D12_VIEWPORT,
+    scissor: Option<RECT>,
+    scale: f32,
+    anchored: bool,
+) -> Vec<(D3D12_VIEWPORT, RECT)> {
+    let whole = scissor.unwrap_or(RECT {
+        left: own.TopLeftX as i32,
+        top: own.TopLeftY as i32,
+        right: (own.TopLeftX + own.Width) as i32,
+        bottom: (own.TopLeftY + own.Height) as i32,
+    });
+    if !anchored {
+        return vec![(shrunk_viewport(own, scale), whole)];
+    }
+    // Along one side: the viewport's start for a piece shrunk toward `toward`, and the piece's span on screen.
+    let along = |start: f32, size: f32, toward: f32, from: f32, to: f32| {
+        let begin = start + size * toward * (1.0 - scale);
+        (begin, (begin + size * from * scale).round() as i32, (begin + size * to * scale).round() as i32)
+    };
+    let mut pieces = Vec::with_capacity(9);
+    for row in 0..3 {
+        let (y, top, bottom) = along(own.TopLeftY, own.Height, UI_TOWARD[row], UI_ROWS[row], UI_ROWS[row + 1]);
+        for column in 0..3 {
+            let (x, left, right) =
+                along(own.TopLeftX, own.Width, UI_TOWARD[column], UI_COLUMNS[column], UI_COLUMNS[column + 1]);
+            let rect = RECT {
+                left: left.max(whole.left),
+                top: top.max(whole.top),
+                right: right.min(whole.right),
+                bottom: bottom.min(whole.bottom),
+            };
+            if rect.left < rect.right && rect.top < rect.bottom {
+                let viewport =
+                    D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: own.Width * scale, Height: own.Height * scale, ..own };
+                pieces.push((viewport, rect));
+            }
+        }
+    }
+    pieces
 }
 
 /// The console's own primitive topologies.

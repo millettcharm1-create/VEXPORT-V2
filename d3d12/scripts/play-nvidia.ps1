@@ -713,7 +713,31 @@ if (-not $DryRun -and $dataDir -and "$($settings.VEXPORT_OUTPUT)" -match '^(\d+)
         }
     }
 }
-$titleGraphics = if ($settings.VEXPORT_TITLE_GRAPHICS) { "$($settings.VEXPORT_TITLE_GRAPHICS)" } else { 'keep' }
+# Vexport (2026-12-01): the lighter set is the default ('performance'; asked for: driving fast, the world streamed in
+# faster than its memory could be copied, down to 6 frames a second in session play-1130-200341). 'keep' leaves the
+# title's settings file as it is; 'full' writes back, from the copy kept before the first change ($file.original),
+# what the lighter set changed. Set VEXPORT_TITLE_GRAPHICS in vexport-settings.txt or -More.
+$titleGraphics = if ($settings.VEXPORT_TITLE_GRAPHICS) { "$($settings.VEXPORT_TITLE_GRAPHICS)" } else { 'performance' }
+$lighterNames = 'rtDynamicShadows', 'rtLODLightShadows', 'ssroSampleCount', 'motionBlur', 'shadowParticleShadows',
+    'sharpenEnabled', 'grassLod', 'lodScale', 'vehicleHDCount', 'directionalScreenSpaceShadowQuality',
+    'worldHeightShadowQuality', 'anisotropicFiltering', 'vSync'
+if (-not $DryRun -and $titleGraphics -eq 'full' -and $dataDir) {
+    Get-ChildItem (Join-Path $dataDir '*\storage\settings\settings.xml') -ErrorAction SilentlyContinue | ForEach-Object {
+        $file = $_.FullName
+        if (-not (Test-Path "$file.original")) { return }
+        $text = [IO.File]::ReadAllText($file)
+        $was = [IO.File]::ReadAllText("$file.original")
+        $new = $text
+        foreach ($name in $lighterNames) {
+            $m = [regex]::Match($was, "<$name value=`"([^`"]*)`" />")
+            if ($m.Success) { $new = [regex]::Replace($new, "(<$name value=`")[^`"]*(`" />)", "`${1}$($m.Groups[1].Value)`${2}") }
+        }
+        if ($new -ne $text) {
+            [IO.File]::WriteAllText($file, $new, (New-Object Text.UTF8Encoding $false))
+            Write-Host "The title's graphics settings: the full set written back from $file.original."
+        }
+    }
+}
 if (-not $DryRun -and $titleGraphics -eq 'performance' -and $dataDir) {
     $lighter = [ordered]@{
         rtDynamicShadows = 'false'; rtLODLightShadows = 'false'; ssroSampleCount = '0'; motionBlur = 'false'

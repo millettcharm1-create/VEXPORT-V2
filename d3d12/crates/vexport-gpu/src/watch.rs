@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -73,6 +74,8 @@ impl Shard {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
         let latest = before.max(now);
+        // The region's number before the note (see `REGION_MAX`).
+        region_note(&REGION_MAX, page, latest);
         self.written.insert(page, latest);
         self.max_written = self.max_written.max(latest);
         if parts == WHOLE || !parts_on() {
@@ -98,6 +101,166 @@ impl Shard {
             Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
             None => WHOLE,
         }
+    }
+}
+
+/// Vexport: the newest note of each region of [`REGION_PAGES`] pages (2 MiB) of the console's 40-bit address space,
+/// beside the notes themselves (`VEXPORT_REGION_SUMMARY`, on unless `0`).
+///
+/// A refresh asks whether anything of its copy's range was written since the copy took it
+/// ([`nothing_new`] → [`Notes::all_newer`]), and the answer walked every note of the range: in a gameplay
+/// frame (session play-1130-183035) some 9,700 refreshes, 8,500 of them finding nothing to copy, over 9.7 GB of
+/// ranges with 0.1 GB changed, 13 to 30 ms a frame of the submitting thread's refreshes; the only short way was a
+/// part's newest note ([`Shard::max_written`]), and a part is every 64th piece of 64 MiB of the whole space, so a
+/// write anywhere in it spoilt it. With this, a region whose newest note is not newer than the copy's floor is
+/// passed over without a look at the notes, and only a region written since is walked, its own 32 pages: a copy
+/// nothing wrote over is answered in a few loads, and the title's 174 MB graphics heap walks the regions written
+/// this frame instead of all 2,784 of its pages.
+///
+/// A region's number is raised before the note goes in ([`Shard::note`]), so a look at it never finds a region
+/// clean while a newer note of it is in the journal: at worst it answers as a walk a moment earlier would, which a
+/// walk under the parts' locks could do as well. Notes are never taken out, so a region's number only goes up.
+const REGION_SHIFT: u32 = 5;
+const REGION_PAGES: usize = 1 << REGION_SHIFT;
+/// Regions of the 40-bit space (pages of 64 KiB): 2^40 / 2 MiB.
+const REGIONS: usize = 1 << (40 - 16 - REGION_SHIFT);
+/// The most regions a range is looked at by region; a longer range is walked as before.
+const REGIONS_MOST: usize = 1 << 14;
+
+static REGION_MAX: [AtomicU64; REGIONS] = [const { AtomicU64::new(0) }; REGIONS];
+
+/// Calls of [`Notes::all_newer`] answered by the regions alone, and those that walked some region.
+pub(crate) static REGION_ANSWERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn region_summary() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VEXPORT_REGION_SUMMARY").is_none_or(|v| v != "0"))
+}
+
+/// Raises the newest note of `page`'s region in `regions` to `latest`.
+fn region_note(regions: &[AtomicU64], page: usize, latest: u64) {
+    if let Some(r) = regions.get(page >> REGION_SHIFT) {
+        r.fetch_max(latest, Ordering::Release);
+    }
+}
+
+/// The regions of pages `[first, last)` in `regions`, each with the pages of it that lie in the range, if the range
+/// lies in them and is not too long to look at by region.
+fn regions_of(regions: &[AtomicU64], first: usize, last: usize) -> Option<impl Iterator<Item = (u64, usize, usize)> + '_> {
+    if first >= last {
+        return None;
+    }
+    let (a, b) = (first >> REGION_SHIFT, ((last - 1) >> REGION_SHIFT) + 1);
+    if b > regions.len() || b - a > REGIONS_MOST {
+        return None;
+    }
+    Some((a..b).map(move |r| {
+        let start = (r << REGION_SHIFT).max(first);
+        let end = ((r + 1) << REGION_SHIFT).min(last);
+        (regions[r].load(Ordering::Acquire), start, end)
+    }))
+}
+
+/// Whether `walk` holds for each region of `[first, last)` whose newest note is newer than `floor` (given its pages);
+/// `None`: not answerable by region (the summary off, or the range out of it). The regions' part of
+/// [`Notes::all_newer`], apart for the tests.
+fn by_regions(
+    regions: &[AtomicU64],
+    first: usize,
+    last: usize,
+    floor: u64,
+    mut walk: impl FnMut(usize, usize) -> bool,
+) -> Option<bool> {
+    let mut walked = false;
+    let all = regions_of(regions, first, last)?.all(|(newest, from, to)| {
+        if newest <= floor {
+            return true;
+        }
+        walked = true;
+        walk(from, to)
+    });
+    REGION_ANSWERS[usize::from(walked)].fetch_add(1, Ordering::Relaxed);
+    Some(all)
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::{AtomicU64, REGION_PAGES, by_regions, region_note};
+
+    fn regions(n: usize) -> Vec<AtomicU64> {
+        (0..n).map(|_| AtomicU64::new(0)).collect()
+    }
+
+    /// A range nothing wrote over since the floor is answered without a walk; only regions written since are
+    /// walked, each for its own pages within the range.
+    #[test]
+    fn only_regions_written_since_the_floor_are_walked() {
+        let r = regions(8);
+        // Page 5 written by asking 10, a page of region 3 by asking 40.
+        region_note(&r, 5, 10);
+        region_note(&r, 3 * REGION_PAGES + 1, 40);
+        let mut walked = Vec::new();
+        // Copied after asking 20: region 0 (asking 10) is passed over; region 3 is walked for its part of the range.
+        let all = by_regions(&r, 2, 3 * REGION_PAGES + 4, 20, |from, to| {
+            walked.push((from, to));
+            true
+        });
+        assert_eq!(all, Some(true));
+        assert_eq!(walked, [(3 * REGION_PAGES, 3 * REGION_PAGES + 4)]);
+        // Copied after asking 50: nothing is newer, nothing is walked.
+        let mut any = false;
+        assert_eq!(by_regions(&r, 0, 8 * REGION_PAGES, 50, |_, _| { any = true; true }), Some(true));
+        assert!(!any);
+        // A walk that finds a newer write says so.
+        assert_eq!(by_regions(&r, 0, 8 * REGION_PAGES, 20, |_, _| false), Some(false));
+    }
+
+    /// The regions' answer is the full walk's, for random notes, ranges, floors and page tests.
+    #[test]
+    fn by_regions_answers_as_the_full_walk_does() {
+        use std::collections::BTreeMap;
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let pages = 16 * REGION_PAGES;
+        for _ in 0..300 {
+            let r = regions(16);
+            let mut written: BTreeMap<usize, u64> = BTreeMap::new();
+            for _ in 0..next(40) {
+                let (page, now) = (next(pages as u64) as usize, 1 + next(100));
+                let latest = written.get(&page).copied().unwrap_or(0).max(now);
+                region_note(&r, page, latest);
+                written.insert(page, latest);
+            }
+            for _ in 0..20 {
+                let first = next(pages as u64) as usize;
+                let last = first + 1 + next((pages - first) as u64) as usize;
+                let floor = next(110);
+                // A page test as `nothing_new` has: a note is fine if not past this page's own taking.
+                let cut = next(110);
+                let pred = |p: usize, w: u64| w <= cut + (p as u64 % 7);
+                let walk = written.range(first..last).all(|(&p, &w)| w <= floor || pred(p, w));
+                let regional = by_regions(&r, first, last, floor, |from, to| {
+                    written.range(from..to).all(|(&p, &w)| w <= floor || pred(p, w))
+                });
+                assert_eq!(regional, Some(walk), "range {first}..{last}, floor {floor}");
+            }
+        }
+    }
+
+    /// A region's number only goes up, whatever order notes come in.
+    #[test]
+    fn a_region_keeps_its_newest_note() {
+        let r = regions(2);
+        region_note(&r, 1, 30);
+        region_note(&r, 2, 10);
+        assert_eq!(r[0].load(std::sync::atomic::Ordering::Relaxed), 30);
+        // Past the regions: nothing noted, nothing answered by them.
+        region_note(&r, 5 * REGION_PAGES, 99);
+        assert_eq!(by_regions(&r, 0, 5 * REGION_PAGES, 0, |_, _| true), None);
+        assert_eq!(by_regions(&r, 4, 4, 0, |_, _| true), None);
     }
 }
 
@@ -198,6 +361,15 @@ impl Notes {
     /// `floor`, in no order: a part whose largest note is not newer is passed
     /// over without a look. (maren-halv/VIctory-DXR 79a92c7, GPL-3.0.)
     fn all_newer(&self, first: usize, last: usize, floor: u64, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        // Vexport: region by region, the regions nothing newer wrote over passed by (`REGION_MAX`).
+        if region_summary()
+            && let Some(all) = by_regions(&REGION_MAX, first, last, floor, |from, to| {
+                let s = self.read(shard_of(from));
+                s.written.range(from..to).all(|(&p, &w)| w <= floor || pred(p, w))
+            })
+        {
+            return all;
+        }
         match pieces(first, last) {
             Some(mut pieces) => pieces.all(|(from, to)| {
                 let s = self.read(shard_of(from));
@@ -2218,7 +2390,8 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed() -> Alone {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -2509,11 +2682,76 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 });
 
 /// The guards, alone.
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_write() {
-        return g;
+#[track_caller]
+fn guards() -> Alone {
+    let g = match GUARDS.try_write() {
+        Ok(g) => g,
+        Err(_) => waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner())),
+    };
+    Alone {
+        g,
+        #[cfg(feature = "diagnostics")]
+        since: (std::time::Instant::now(), std::panic::Location::caller()),
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Vexport: the guards held alone. With diagnostics, how long and by which line of the runtime is counted when it
+/// is let go ([`alone_report`]): in a gameplay frame (session play-1130-183035) refreshes and faults waited 16 to 32
+/// ms a frame for the guards while faults waited only 0.02 ms for their shared hold, so the time goes to those
+/// that hold them alone, and nothing said which those were.
+struct Alone {
+    g: std::sync::RwLockWriteGuard<'static, Guards>,
+    #[cfg(feature = "diagnostics")]
+    since: (std::time::Instant, &'static std::panic::Location<'static>),
+}
+
+impl std::ops::Deref for Alone {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for Alone {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.g
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Alone {
+    fn drop(&mut self) {
+        let (since, at) = self.since;
+        let ns = since.elapsed().as_nanos() as u64;
+        let mut held = HELD_ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = held.entry((at.file(), at.line())).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += ns;
+    }
+}
+
+/// Per line of the runtime that took the guards alone: how many times, and nanoseconds held.
+#[cfg(feature = "diagnostics")]
+static HELD_ALONE: Mutex<std::collections::BTreeMap<(&'static str, u32), (u64, u64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// For the memory line: the lines that held the guards alone longest since the last call, per frame over `frames`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn alone_report(frames: f64) -> String {
+    let taken = std::mem::take(&mut *HELD_ALONE.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut by_time: Vec<_> = taken.into_iter().collect();
+    by_time.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    let frames = frames.max(1.0);
+    let total: u64 = by_time.iter().map(|(_, (_, ns))| ns).sum();
+    let top: Vec<String> = by_time
+        .iter()
+        .take(6)
+        .map(|((file, line), (n, ns))| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            format!("{file}:{line} {:.2} ms in {:.1}", *ns as f64 / 1e6 / frames, *n as f64 / frames)
+        })
+        .collect();
+    format!("{:.2} ms a frame in all; {}", total as f64 / 1e6 / frames, top.join(", "))
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -4331,7 +4569,8 @@ fn forget_views(first: usize, last: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn title_memory_changed(at: usize, len: usize) -> Alone {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);

@@ -493,9 +493,13 @@ impl Card {
 /// ranges declared as written. A write outside them is seen by later
 /// shaders, as before, and goes back to the title the next time a declared
 /// range holds its piece (before: never).
+///
+/// Not on an integrated GPU (`crate::placement`): its "card memory" is the PC's, so a second side would double the
+/// bytes in the same memory and add a copy between them.
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VEXPORT_CARD_BUFFERS").is_none_or(|v| v != "0"))
+        && crate::placement::separate_card_memory()
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
@@ -1009,18 +1013,76 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// The share of the card's budget (percent) up to which windows go into card memory the CPU maps: 80, and while
+/// the PC's memory is under pressure (`crate::residency::pressured`) up to 4 below the line textures stop at
+/// (`VEXPORT_TEXTURE_ROOM_PERCENT`, 90), never below 80. A window not on the card is the PC's memory: driving fast
+/// (session play-1130-163435), the card stood at 81 % of its budget, so the windows' 4.2 GB were the PC's, the PC
+/// had 336 MB free at the least, and frames took up to 2 s, nearly all of it copies of title memory waiting for
+/// pages Windows had put on disk. No texture waited for room in that session.
+fn mapped_line_percent(pressured: bool, texture_room: u64) -> u64 {
+    if pressured { texture_room.saturating_sub(4).max(80) } else { 80 }
+}
+
+fn once_mapped_line(line: u64) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            percent = line,
+            "the PC's memory is under pressure: windows of title memory may take the card's memory up to this share of its budget (VEXPORT_WINDOWS_BAR_MB)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    use super::nesting;
+
+    #[test]
+    fn windows_inside_larger_ones_are_counted_and_those_that_share_a_start_apart() {
+        const M: u64 = 1 << 20;
+        // A 4 MiB cell with a 1 MiB window at its start, another 1 MiB window in its middle, and a tail of
+        // 2 MiB from its middle; a lone window elsewhere.
+        let windows = [(0, M), (0, 4 * M), (2 * M, M), (2 * M, 2 * M), (100 * M, M)];
+        let [inside, same_start] = nesting(windows.into_iter());
+        // At 0: the 1 MiB window shares the cell's start. At 2 MiB: the 1 MiB window shares the tail's start,
+        // and the tail lies inside the cell. The lone window is in nothing.
+        assert_eq!(same_start, 2 * M);
+        assert_eq!(inside, 2 * M + 2 * M);
+        assert_eq!(nesting(std::iter::empty()), [0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod mapped_line_tests {
+    use super::mapped_line_percent;
+
+    #[test]
+    fn windows_take_more_of_the_card_only_while_the_pc_is_short_of_memory() {
+        assert_eq!(mapped_line_percent(false, 90), 80);
+        assert_eq!(mapped_line_percent(true, 90), 86);
+        // Where textures stop earlier (80, with FSR frame generation), never below the old line.
+        assert_eq!(mapped_line_percent(true, 80), 80);
+        assert_eq!(mapped_line_percent(true, 97), 93);
+    }
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let most = window_mapped_most();
-    if most == 0 {
+    // On an integrated GPU "card memory the CPU maps" is the PC's memory again (`crate::placement`).
+    if most == 0 || !crate::placement::separate_card_memory() {
         return None;
     }
     let host = host()?;
+    let line = mapped_line_percent(crate::residency::pressured(), crate::resource::room_percent());
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * line
     {
         return None;
+    }
+    if line > 80 {
+        once_mapped_line(line);
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -6423,6 +6485,53 @@ fn fine() -> bool {
 pub(crate) fn window_cover() -> u64 {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
+}
+
+/// For the memory line: of the windows alive, the bytes of those that lie
+/// wholly inside a larger one, and of those, the bytes of those that begin
+/// where a longer one begins ([`nesting`]). Asked for on 2026-12-01: the
+/// windows held 4,200 MB over 2,502 MB of title memory (1.7 GB more than
+/// once), and a window could share the buffer of a larger one it lies in.
+/// One that begins where the larger begins has every offset in the buffer
+/// as the larger has it, so nothing that makes views, copies or fetches of
+/// a copy would need to know it shares: measured first, to know whether
+/// that much of it is worth the change.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_nesting() -> [u64; 2] {
+    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    nesting(loose.keys().copied())
+}
+
+/// See [`window_nesting`]: `windows` (start, bytes) in order of start, then
+/// length.
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+fn nesting(windows: impl Iterator<Item = (u64, u64)>) -> [u64; 2] {
+    let windows: Vec<(u64, u64)> = windows.collect();
+    let (mut inside, mut same_start) = (0, 0);
+    // The farthest end of the windows that begin before the group looked at.
+    let mut before_end = 0;
+    let mut i = 0;
+    while i < windows.len() {
+        let start = windows[i].0;
+        let mut j = i;
+        while j < windows.len() && windows[j].0 == start {
+            j += 1;
+        }
+        // Sorted by length within the group: the last is the longest.
+        let longest = start + windows[j - 1].1;
+        for &(_, bytes) in &windows[i..j] {
+            let end = start + bytes;
+            if end < longest {
+                same_start += bytes;
+                inside += bytes;
+            } else if before_end >= end {
+                inside += bytes;
+            }
+        }
+        before_end = before_end.max(longest);
+        i = j;
+    }
+    [inside, same_start]
 }
 
 /// The bytes `windows` (start, bytes; in order of start) lie over, each

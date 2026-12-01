@@ -29,6 +29,12 @@ mod capture;
 mod census;
 #[cfg(windows)]
 mod compose;
+/// Vexport: the title's interface drawn smaller, each part by its own edge (`VEXPORT_UI_SCALE`).
+#[cfg(windows)]
+mod ui_scale;
+/// Vexport: where host memory lies physically (a card's own memory or the PC's), apart from the guest contract.
+#[cfg(windows)]
+mod placement;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

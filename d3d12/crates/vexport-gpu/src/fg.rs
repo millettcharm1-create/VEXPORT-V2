@@ -1217,7 +1217,7 @@ const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether a draw of a pipeline with shaders `hashes` is the interface composite: `triangle` (three
 /// vertices, one instance) and every shader of [`INTERFACE_COMPOSITE`] among them.
-fn is_interface_composite(triangle: bool, hashes: &[&str]) -> bool {
+pub(crate) fn is_interface_composite(triangle: bool, hashes: &[&str]) -> bool {
     triangle && INTERFACE_COMPOSITE.iter().all(|hash| hashes.contains(hash))
 }
 

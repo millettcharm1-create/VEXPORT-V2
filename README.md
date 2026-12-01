@@ -242,6 +242,11 @@ Examples:
 VEXPORT_MOUSE_SENSITIVITY=1.5
 # Invert the mouse's up and down
 VEXPORT_MOUSE_INVERT_Y=1
+# The game's own graphics settings: 'performance' (the default: shorter level-of-detail and grass distances,
+# no ray-traced dynamic shadows, no motion blur; less of the world streams in when driving fast), or 'full'
+VEXPORT_TITLE_GRAPHICS=full
+# Make the game's interface (HUD, minimap, menus) smaller: 0.5 to 1 of its size (new, not yet measured)
+VEXPORT_UI_SCALE=0.75
 # Choose which controller button Shift, Space, Ctrl and R press on foot
 # (buttons: A B X Y LB RB LS RS; LS is a click of the left stick)
 VEXPORT_KBM_FOOT=Shift=LS,Space=A,Ctrl=B,R=X
