@@ -152,6 +152,9 @@ pub(crate) enum Strategy {
     PipelinesAheadCap,
     /// Pipelines made ahead that the title has not created after a while are let go.
     PipelinesAheadLetGo,
+    /// While the card's own budget has room, host buffers the CPU only writes (texture staging, small upload
+    /// buffers, shared buffers of copies no CPU reads) go into card memory the CPU maps, not the PC's memory.
+    CardFirst,
 }
 
 /// One row of [`TABLE`].
@@ -170,7 +173,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 39] = [
+pub(crate) static TABLE: [Row; 40] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -522,6 +525,15 @@ pub(crate) static TABLE: [Row; 39] = [
         what: "with VEXPORT_PIPELINES_AHEAD=1, a pipeline made ahead that the title has not created VEXPORT_PIPELINES_AHEAD_LET_GO_S (180; 30 to 3600) seconds after the ahead thread handed them out is let go, with its host pipeline (nothing bound it: only the title's own pipelines are bound, and those are taken out of the ahead table when created); when the title creates it later, it is made as without the switch (loaded from the pipeline library on disk in milliseconds, or compiled again). Those known to take long (slow-pipelines.txt; on NVIDIA none of them is in the library, their static samplers) are kept unless VEXPORT_PIPELINES_AHEAD_LET_GO_SLOW=1. The title's own host pipelines are never let go here (pipeline/ahead.rs let_go; decided by the ahead thread at its sweeps, so VEXPORT_AB does not switch it)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::CardFirst,
+        switch: "VEXPORT_CARD_FIRST",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "while the card's own budget has room (residency/budget.rs card_first_room: the card's use as QueryVideoMemoryInfo counts it, plus the new bytes, plus VEXPORT_CARD_FIRST_MARGIN_MB (512), under VEXPORT_CARD_FIRST_LINE percent of its budget (85; never past 4 under the textures' line)), host memory the CPU only writes is made in card memory the CPU maps (D3D12_HEAP_TYPE_GPU_UPLOAD, resizable BAR) instead of the PC's: blocks of texture staging (pool.rs staging: a pool of card blocks beside the PC's), blocks of small upload buffers (pool/small.rs: upload buffers of up to 4 MiB; upload memory is write-combined already, so the CPU's way of using it does not change), and shared buffers of host copies no CPU reads (memclass.rs card_first_shared_wanted, pool/small.rs card_first_shared): windows outside buffers (no shader is declared to write one, as VEXPORT_WINDOWS_BAR_MB already counts on) and title buffer copies wholly in GPU read-only memory while VEXPORT_GPU_READ_ONLY_NO_BACK is on and neither VEXPORT_GPU_READ_ONLY_SEND_CHANGED nor VEXPORT_GPU_READ_ONLY_UPLOAD_ONCE can be. What the CPU reads back (copies shaders write, compared and fetched on the CPU) stays the PC's. Once the card's use passes the line it is tight until it is 5 points under it again (looked at once a second, pool.rs room): no new card memory for these and no empty card block kept, so the blocks drain back as their pieces go and new pieces are the PC's; live buffers are not moved. Decided when a block or buffer is made, so VEXPORT_AB switches only those made after; the residency line counts the MB placed so, alive, and turned down",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -757,6 +769,16 @@ mod tests {
             assert_eq!((row.switch, row.on_by_default, row.class, row.job), (switch, false, None, super::Job::Placement));
             assert!(row.measured.starts_with("not measured yet"), "{switch}");
         }
+    }
+
+    /// Card first changes where memory lies, not what is copied: off until a run says it pays.
+    #[test]
+    fn the_card_first_row() {
+        let row = &TABLE[Strategy::CardFirst as usize];
+        assert_eq!(
+            (row.switch, row.on_by_default, row.class, row.job, row.measured),
+            ("VEXPORT_CARD_FIRST", false, None, super::Job::Placement, "not measured yet")
+        );
     }
 
     /// Unset is the default; `0` is off; anything else is on.

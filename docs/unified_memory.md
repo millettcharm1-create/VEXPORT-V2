@@ -275,6 +275,28 @@ Ideas not built yet, from the measurements and the sources above:
   buffers are not capped: each is data a list reads. The residency line says, appended, with or without the switch:
   MB a second by kind since the last line (grew, the most in one second, let go and shrank with the PC short and
   not), and what the budget let go sooner and refused.
+- Card first: what the CPU only writes, in the card's memory while the card has room. Built, off by default, not
+  measured yet: `VEXPORT_CARD_FIRST` (policy.rs `CardFirst`; `residency/budget.rs` card first, `pool.rs` staging,
+  `pool/small.rs` `card_first_shared`, memclass.rs `card_first_shared_wanted`). On the 32 GB PC with an RTX 5070 Ti
+  (16 GB, resizable BAR, GPU upload heaps) the PC ran out of its memory (29-30 GB private) while the census had ~6.4 GB
+  of ours on the card, and "the PC's shared with the card 2018 MB": shared buffers of host copies (855 MB), blocks of
+  shared buffers (608 MB) and upload buffers, mostly blocks of texture staging (~400 MB). With the switch, while the
+  card's use (QueryVideoMemoryInfo, which counts GPU upload heaps: they are the card's L1 memory), the new bytes and
+  `VEXPORT_CARD_FIRST_MARGIN_MB` (512) stay under `VEXPORT_CARD_FIRST_LINE` percent of the card's budget (85, never
+  past 4 under the textures' line), these are made in card memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`)
+  instead: blocks of texture staging (a pool of card blocks looked in first), blocks of upload buffers of up to 4 MiB
+  (upload memory is write-combined for the CPU already, so its use does not change), and shared buffers of host
+  copies no CPU reads: windows (no shader is declared to write one) and one-sided title buffer copies wholly in GPU
+  read-only memory with `VEXPORT_GPU_READ_ONLY_NO_BACK` on and neither `VEXPORT_GPU_READ_ONLY_SEND_CHANGED` nor
+  `VEXPORT_GPU_READ_ONLY_UPLOAD_ONCE`. What the CPU reads back (copies shaders write, snapshotted and compared on the
+  CPU) stays the PC's: a CPU read of card memory crosses the bus uncached. Past the line the card is tight until its
+  use is 5 points under it (looked at once a second): no new card memory for these, no empty card block kept, so card
+  blocks go back as their pieces do and new pieces are the PC's. Live buffers are not moved (their address is what
+  lists in the air read). Over its budget the system may page GPU upload memory out to the PC's memory, which is
+  what the line and margin are for. The residency line (diagnostics builds) says the MB placed so by kind, alive and
+  made since the start, the turned-down askings and how often the card was tight. What a run should show: private
+  bytes and "the PC's shared with the card" lower by about what card first holds alive, the card's use higher by
+  the same, frame time no worse (detile into staging now writes across the bus).
 - Textures the title fills, in view memory behind the guard, are hashed whole when the guard saw no write to them:
   at every refresh in their first 64 frames (`HOT_FRAMES`), at their turn every eighth frame, and at every refresh
   for a while after a hash found a change the guard did not see (texture.rs `Staging::refresh_timed`). That hashing
@@ -591,6 +613,9 @@ Switches the audit found documented only in code comments:
 | `VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS` | a new GPU read-only window inside a window made earlier is a buffer placed over its memory, refreshed as it | off |
 | `VEXPORT_GPU_READ_ONLY_WINDOWS_BAR` | GPU read-only windows take the windows' BAR line under pressure at all times | off |
 | `VEXPORT_SEND_BAR` | sends to copies on the card through BAR memory | off (measured a loss) |
+| `VEXPORT_CARD_FIRST` | texture staging, small upload buffers and shared buffers no CPU reads in card memory the CPU maps while the card has room (policy.rs `CardFirst`) | off |
+| `VEXPORT_CARD_FIRST_LINE` | with `VEXPORT_CARD_FIRST`, percent of the card's budget it fills up to (never past 4 under the textures' line) | 85 |
+| `VEXPORT_CARD_FIRST_MARGIN_MB` | with `VEXPORT_CARD_FIRST`, MB of the card's budget left free under that line | 512 |
 
 ## Sources
 
@@ -609,3 +634,5 @@ Switches the audit found documented only in code comments:
 - [Recording command lists and bundles (Microsoft)](https://learn.microsoft.com/en-us/windows/win32/direct3d12/recording-command-lists-and-bundles)
 - [Practical DX12: programming model and hardware capabilities (AMD GPUOpen)](https://gpuopen.com/wp-content/uploads/2016/03/Practical_DX12_Programming_Model_and_Hardware_Capabilities.pdf)
 - [ID3D12PipelineLibrary (Microsoft)](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nn-d3d12-id3d12pipelinelibrary)
+- [Residency: budgets, and demotion to the PC's memory as a last resort (Microsoft)](https://learn.microsoft.com/windows/win32/direct3d12/residency)
+- [DXGI_QUERY_VIDEO_MEMORY_INFO (Microsoft)](https://learn.microsoft.com/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info)

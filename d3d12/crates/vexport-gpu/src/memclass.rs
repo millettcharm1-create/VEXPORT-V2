@@ -290,6 +290,37 @@ pub(crate) fn cpu_only_no_back() -> bool {
     crate::policy::on(crate::policy::Strategy::CpuOnlyNoBack)
 }
 
+/// Whether a host copy of `[start, start + len)` about to get a shared buffer may get it in card memory the CPU maps
+/// with card first (`VEXPORT_CARD_FIRST`, `crate::pool::small::card_first_shared`): only where no CPU reads that
+/// buffer, as the CPU reads card memory across the bus, uncached. That is
+/// - a `window` outside buffers: no shader is declared to write one (`crate::shadow`'s `window_mapped_most`, which
+///   puts windows in such memory already with `VEXPORT_WINDOWS_BAR_MB`), so no snapshot or compare reads it; the
+///   refresh only writes it;
+/// - a title buffer copy with no side on the card (`one_sided`) wholly in GPU read-only memory while shader writes
+///   there are left out of the copy-back (`VEXPORT_GPU_READ_ONLY_NO_BACK`, now) and neither strategy that compares
+///   such a copy with title memory can be on (`VEXPORT_GPU_READ_ONLY_SEND_CHANGED`,
+///   `VEXPORT_GPU_READ_ONLY_UPLOAD_ONCE`): nothing then snapshots, compares or fetches it.
+///
+/// Every other copy stays the PC's: the copy-back snapshots and compares its CPU side on the CPU.
+pub(crate) fn card_first_shared_wanted(start: u64, len: u64, window: bool, one_sided: bool) -> bool {
+    use crate::policy::{Strategy, ever_on, on};
+    if !on(Strategy::CardFirst) {
+        return false;
+    }
+    window
+        || one_sided
+            && unread_copy(
+                class_of(start, len),
+                on(Strategy::GpuReadOnlyNoBack),
+                ever_on(Strategy::GpuReadOnlySendChanged) || ever_on(Strategy::GpuReadOnlyUploadOnce),
+            )
+}
+
+/// [`card_first_shared_wanted`] for a title buffer copy, of the class of its memory and the strategies.
+fn unread_copy(class: Option<Class>, no_back: bool, compared: bool) -> bool {
+    class == Some(Class::GpuReadOnly) && no_back && !compared
+}
+
 /// Whether 64 KiB blocks wholly in CPU-only title memory are left out of the
 /// guards and the refreshes (`VEXPORT_CPU_ONLY_UNGUARDED`, on unless `0`;
 /// `VEXPORT_AB` switches it by turns): never made read-only, never told
@@ -1273,6 +1304,19 @@ fn cost_text(rows: &[[u64; field::N]; 5], gaps: &[u64; 4], frames: f64) -> Optio
 #[cfg(test)]
 mod tests {
     use super::{Class, Regions};
+
+    /// Card first takes a title buffer copy only wholly GPU read-only, left out of the copy-back and compared by
+    /// nothing; any other class, or a mixed or unknown range, stays the PC's.
+    #[test]
+    fn card_first_takes_only_copies_no_cpu_reads() {
+        use super::unread_copy;
+        assert!(unread_copy(Some(Class::GpuReadOnly), true, false));
+        assert!(!unread_copy(Some(Class::GpuReadOnly), false, false));
+        assert!(!unread_copy(Some(Class::GpuReadOnly), true, true));
+        assert!(!unread_copy(Some(Class::WriteCombined), true, false));
+        assert!(!unread_copy(Some(Class::CpuOnly), true, false));
+        assert!(!unread_copy(None, true, false));
+    }
 
     /// The protections the title asks for, by class (one session of
     /// 2026-11-29 lists them in the header).

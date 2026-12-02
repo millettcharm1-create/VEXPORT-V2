@@ -117,6 +117,8 @@ fn piece_len(size: u64) -> Option<u64> {
 /// The blocks of one kind of buffer.
 pub(crate) struct Small {
     kind: usize,
+    /// Its blocks are card memory the CPU maps (`VEXPORT_CARD_FIRST`, [`card_first_shared`]), not the PC's.
+    card: bool,
     pool: Mutex<Pool<ID3D12Heap>>,
     /// Pieces whose buffers went and whose submissions have run, put back in
     /// [`Small::pool`] at its next use.
@@ -132,10 +134,28 @@ impl Small {
     const fn new(kind: usize) -> Small {
         Small {
             kind,
+            card: false,
             pool: Mutex::new(Pool::with_block(KEPT, BLOCK_SMALL).counted(if kind == UPLOAD {
                 super::COUNTED_UPLOAD
             } else {
                 super::COUNTED_SHARED
+            })),
+            back: Mutex::new(Vec::new()),
+            held: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+        }
+    }
+
+    /// The same kind in blocks of card memory the CPU maps, counted with card first's, not the PC's memory.
+    const fn card_first(kind: usize) -> Small {
+        use crate::residency::budget::{CARD_SHARED_BLOCKS, CARD_UPLOAD_BLOCKS};
+        Small {
+            kind,
+            card: true,
+            pool: Mutex::new(Pool::with_block(KEPT, BLOCK_SMALL).card_first(if kind == UPLOAD {
+                CARD_UPLOAD_BLOCKS
+            } else {
+                CARD_SHARED_BLOCKS
             })),
             back: Mutex::new(Vec::new()),
             held: AtomicU64::new(0),
@@ -157,6 +177,12 @@ impl Small {
 }
 
 static SMALL: [Small; 2] = [Small::new(UPLOAD), Small::new(SHARED)];
+/// Card first's (`VEXPORT_CARD_FIRST`): upload buffers, looked in first by [`buffer`] while it is on (upload memory
+/// is write-combined for the CPU either way), and shared buffers that no CPU reads ([`card_first_shared`]).
+static SMALL_CARD: [Small; 2] = [Small::card_first(UPLOAD), Small::card_first(SHARED)];
+/// Shared buffers over [`MOST`] made by [`card_first_shared`] in card memory the CPU maps: only its `held`, the bytes
+/// alive, is used (no pool, no blocks).
+static OWN_CARD: Small = Small::card_first(SHARED);
 
 /// A buffer's piece on its way back: in its pool's [`Small::back`] when
 /// dropped.
@@ -260,8 +286,11 @@ fn give_back_with(buffer: &ID3D12Resource, small: &'static Small, piece: Piece, 
 }
 
 /// The heap properties of a kind's blocks: those of its buffers of their own.
-fn properties(kind: usize) -> D3D12_HEAP_PROPERTIES {
-    if kind == UPLOAD {
+fn properties(kind: usize, card: bool) -> D3D12_HEAP_PROPERTIES {
+    if card {
+        // Card first: the card's own memory, which the CPU maps write-combined through the BAR.
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() }
+    } else if kind == UPLOAD {
         D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }
     } else {
         D3D12_HEAP_PROPERTIES {
@@ -275,13 +304,20 @@ fn properties(kind: usize) -> D3D12_HEAP_PROPERTIES {
 
 /// A block of `kind`, resident and mapped for the card; none while the PC's
 /// commit is critical (buffers of their own take 64 KiB each, a block 64 MiB).
-fn block(device: &ID3D12Device, kind: usize) -> Option<ID3D12Heap> {
-    if crate::residency::critical_commit() {
+///
+/// A card first block (`card`) is made only while the card's budget has room for it
+/// (`crate::residency::budget::card_first_room`); it takes none of the PC's commit, so that is not asked.
+fn block(device: &ID3D12Device, kind: usize, card: bool) -> Option<ID3D12Heap> {
+    if card {
+        if !crate::residency::budget::card_first_room(block_bytes()) {
+            return None;
+        }
+    } else if crate::residency::critical_commit() {
         return None;
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: block_bytes(),
-        Properties: properties(kind),
+        Properties: properties(kind, card),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
     };
@@ -298,7 +334,15 @@ fn block(device: &ID3D12Device, kind: usize) -> Option<ID3D12Heap> {
         return None;
     }
     #[cfg(feature = "diagnostics")]
-    crate::census::block(&heap, if kind == UPLOAD { "blocks of upload buffers" } else { "blocks of shared buffers" });
+    crate::census::block(
+        &heap,
+        match (kind == UPLOAD, card) {
+            (true, false) => "blocks of upload buffers",
+            (false, false) => "blocks of shared buffers",
+            (true, true) => "blocks of upload buffers in card memory the CPU maps (VEXPORT_CARD_FIRST)",
+            (false, true) => "blocks of shared buffers in card memory the CPU maps (VEXPORT_CARD_FIRST)",
+        },
+    );
     Some(heap)
 }
 
@@ -319,8 +363,8 @@ fn place_in(
     gone: fn(&'static Small, Piece),
 ) -> Option<(ID3D12Resource, *mut u8, Piece, ID3D12Heap)> {
     let len = piece_len(size)?;
-    let kind = small.kind;
-    let (piece, heap, again) = small.pool().take(len, ALIGN, now(), || block(device, kind))?;
+    let (kind, card) = (small.kind, small.card);
+    let (piece, heap, again) = small.pool().take(len, ALIGN, now(), || block(device, kind, card))?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -332,7 +376,8 @@ fn place_in(
         Flags: if kind == UPLOAD { D3D12_RESOURCE_FLAG_NONE } else { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS },
         ..Default::default()
     };
-    let state = if kind == UPLOAD { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COMMON };
+    // (In card memory the CPU maps, common, as `Host::mapped_card_buffer`'s: a buffer is promoted from it at its use.)
+    let state = if kind == UPLOAD && !card { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COMMON };
     let mut made: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();
     // SAFETY: the piece is no one else's; the heap lives while a piece of it
@@ -381,7 +426,59 @@ pub(crate) fn buffer(device: &ID3D12Device, kind: usize, size: u64) -> Option<(I
     if !on() || piece_len(size).is_none() {
         return None;
     }
+    // Card first: an upload buffer in card memory the CPU maps while the card has room. Upload memory is
+    // write-combined for the CPU already, so what is written and how does not change; the card reads it from its
+    // own memory. (A shared buffer only by `card_first_shared`, whose caller knows that no CPU reads it.)
+    if kind == UPLOAD
+        && crate::residency::budget::card_first_on()
+        && let Some((buffer, data, _)) = place(device, &SMALL_CARD[UPLOAD], size, retired)
+    {
+        return Some((buffer, data));
+    }
     place(device, &SMALL[kind], size, retired).map(|(buffer, data, _)| (buffer, data))
+}
+
+/// A shared buffer of `size` bytes for a host copy: with card first (`VEXPORT_CARD_FIRST`) and `cpu_never_reads`
+/// (`crate::memclass::card_first_shared_wanted`), in card memory the CPU maps while the card's budget has room (a
+/// block of card first's for up to [`MOST`], one of its own past that); else the PC's, as
+/// `Host::shared_buffer` makes it. Mapped, all zeros, shaders may write it, as either.
+///
+/// Only for memory no CPU reads: the CPU reads such memory across the bus, uncached, a few bytes at a time.
+#[cfg_attr(feature = "diagnostics", track_caller)]
+pub(crate) fn card_first_shared(host: &crate::host::Host, size: u64, cpu_never_reads: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    if cpu_never_reads && crate::residency::budget::card_first_on() {
+        if piece_len(size).is_some() {
+            if on()
+                && let Some((buffer, data, _)) = place(&host.device, &SMALL_CARD[SHARED], size, retired)
+            {
+                return Some((buffer, data));
+            }
+        } else if crate::residency::budget::card_first_room(size)
+            && let Some((buffer, data)) = host.mapped_card_buffer(size, true)
+            && !data.is_null()
+        {
+            // Counted while it lives: the token says when the device destroys it.
+            let piece = Piece { block: usize::MAX, start: 0, len: size };
+            if give_back_with(&buffer, &OWN_CARD, piece, own_card_gone) {
+                OWN_CARD.held.fetch_add(size, Ordering::Relaxed);
+                crate::residency::budget::card_first_made(crate::residency::budget::CARD_SHARED_OWN, size);
+            }
+            crate::host::name(&buffer, || "a shared buffer in card memory the CPU maps (VEXPORT_CARD_FIRST)".into());
+            return Some((buffer, data));
+        }
+    }
+    host.shared_buffer(size)
+}
+
+/// A shared buffer of its own that [`card_first_shared`] made is gone.
+fn own_card_gone(_: &'static Small, piece: Piece) {
+    crate::residency::budget::card_first_gone(crate::residency::budget::CARD_SHARED_OWN, piece.len);
+}
+
+/// [`room`] for card first's blocks: free what came back, let go of empty blocks past `limit` (none while the card
+/// is tight or card first is off, `super::room`).
+pub(crate) fn room_card_first(tick: u64, limit: usize) {
+    room_of(&SMALL_CARD, tick, limit);
 }
 
 /// A shared buffer ([`SHARED`]) as [`buffer`] makes one, with the block it lies in and its offset there: for a
@@ -396,10 +493,33 @@ pub(crate) fn shared_in_block(device: &ID3D12Device, size: u64) -> Option<(ID3D1
     place_in(device, &SMALL[SHARED], size, retired).map(|(buffer, data, piece, heap)| (buffer, data, heap, piece.start))
 }
 
+/// [`shared_in_block`], with card first (`VEXPORT_CARD_FIRST`) and `cpu_never_reads`, in a block of card memory the
+/// CPU maps while the card has room ([`card_first_shared`] says which memory may be).
+#[cfg_attr(feature = "diagnostics", track_caller)]
+pub(crate) fn card_first_shared_in_block(
+    device: &ID3D12Device,
+    size: u64,
+    cpu_never_reads: bool,
+) -> Option<(ID3D12Resource, *mut u8, ID3D12Heap, u64)> {
+    if on()
+        && cpu_never_reads
+        && piece_len(size).is_some()
+        && crate::residency::budget::card_first_on()
+        && let Some((buffer, data, piece, heap)) = place_in(device, &SMALL_CARD[SHARED], size, retired)
+    {
+        return Some((buffer, data, heap, piece.start));
+    }
+    shared_in_block(device, size)
+}
+
 /// Makes free what came back and lets go of empty blocks past `limit` (asked
 /// once a second, [`super::room`]).
 pub(crate) fn room(tick: u64, limit: usize) {
-    for small in &SMALL {
+    room_of(&SMALL, tick, limit);
+}
+
+fn room_of(smalls: &'static [Small; 2], tick: u64, limit: usize) {
+    for small in smalls {
         let back = std::mem::take(&mut *small.back.lock().unwrap_or_else(|e| e.into_inner()));
         let gone = match small.pool.try_lock() {
             Ok(mut pool) => {

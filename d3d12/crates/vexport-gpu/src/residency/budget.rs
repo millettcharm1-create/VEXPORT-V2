@@ -121,6 +121,176 @@ pub(crate) fn admit_staging_growth(bytes: u64) -> bool {
     admitted
 }
 
+// Card first (`VEXPORT_CARD_FIRST`, policy.rs `CardFirst`, off by default, not measured yet).
+//
+// The PC of 2026-12-01 (32 GB, RTX 5070 Ti of 16 GB with resizable BAR and GPU upload heaps) ran out of its own
+// memory (29-30 GB private) while the card held some 6.4 GB of ours by the census, and the memory line said
+// "the PC's shared with the card 2018 MB": shared buffers of host copies (shadow.rs, 855 MB), blocks of shared
+// buffers (pool/small.rs, 608 MB) and upload buffers, most of them blocks of texture staging (pool.rs, ~400 MB).
+// Much of that the CPU only writes, and the card's memory the CPU maps (D3D12_HEAP_TYPE_GPU_UPLOAD) takes it as
+// well: it is the card's own memory (L1, counted in its local budget), write-combined for the CPU, so writes go
+// over the bus at about the speed of upload memory's while a CPU read of it crosses the bus uncached, a few bytes at
+// a time (not measured here; MJP's "GPU Memory Pools in D3D12", NVIDIA's "Optimizing DX12 Resource Uploads to the
+// GPU Using CPU-Visible VRAM"). Over its budget the system may page such memory out to the PC's memory (Microsoft's
+// residency notes: "only as an extreme last resort"), so card first stays under a line of the budget with a margin
+// and stops before the card is full.
+//
+// What it does, only with the switch, on a card apart from the PC's memory that offers GPU upload heaps:
+// - [`card_first_room`]: new card memory for these is made only while the card's use, the new bytes and
+//   [`card_first_margin`] stay under [`card_first_line`] percent of its budget, and not while it is tight;
+// - [`card_first_observe`] (once a second, `pool::room`): past the line the card is tight until its use is 5 points
+//   under it; while tight the pools keep no empty card block, so card blocks go back as their pieces do, and new
+//   pieces are the PC's. Live buffers are not moved: a buffer's place is its address for lists in the air.
+
+/// The line, in percent of the card's budget, under which card first makes card memory: `VEXPORT_CARD_FIRST_LINE`
+/// (default 85), from 50 up to 4 under the textures' line (`resource::room_percent`, 90: textures go first).
+pub(crate) fn card_first_line() -> u64 {
+    static LINE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LINE.get_or_init(|| {
+        line_of(std::env::var("VEXPORT_CARD_FIRST_LINE").ok().as_deref(), crate::resource::room_percent())
+    })
+}
+
+fn line_of(value: Option<&str>, texture_room: u64) -> u64 {
+    let asked = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(85);
+    asked.min(texture_room.saturating_sub(4)).max(50)
+}
+
+/// Bytes of the card's budget card first leaves free under its line: `VEXPORT_CARD_FIRST_MARGIN_MB` (default 512).
+fn card_first_margin() -> u64 {
+    static MARGIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        std::env::var("VEXPORT_CARD_FIRST_MARGIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512) * MIB
+    })
+}
+
+/// Whether `bytes` more fit: `used + bytes + margin` within `line` percent of `budget`.
+fn card_fits(budget: u64, used: u64, bytes: u64, line: u64, margin: u64) -> bool {
+    u128::from(used) + u128::from(bytes) + u128::from(margin) <= u128::from(budget) * u128::from(line) / 100
+}
+
+/// Whether the card is tight after a look at it: past the line it becomes so, and it stays so until its use is 5
+/// points under the line.
+fn tight_after(was: bool, budget: u64, used: u64, line: u64) -> bool {
+    let used = u128::from(used) * 100;
+    let budget = u128::from(budget);
+    if was { used > budget * u128::from(line.saturating_sub(5)) } else { used > budget * u128::from(line) }
+}
+
+static CARD_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Times the card became tight since the start.
+static CARD_TIGHT_TIMES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether card first is on for memory made now: the switch, a card apart from the PC's memory, and GPU upload heaps.
+pub(crate) fn card_first_on() -> bool {
+    crate::policy::on(crate::policy::Strategy::CardFirst)
+        && crate::placement::separate_card_memory()
+        && crate::host::host().is_some_and(|h| h.mapped_card_memory())
+}
+
+/// Whether card first is on and the card tight now ([`card_first_observe`]).
+pub(crate) fn card_first_tight() -> bool {
+    CARD_TIGHT.load(Ordering::Relaxed)
+}
+
+/// The card's memory looked at once a second (`pool::room`; `memory` is `Host::video_memory`): tight or not.
+pub(crate) fn card_first_observe(memory: Option<[u64; 4]>) {
+    let Some([budget, used, ..]) = memory else { return };
+    if budget == 0 {
+        return;
+    }
+    let was = CARD_TIGHT.load(Ordering::Relaxed);
+    let now = tight_after(was, budget, used, card_first_line());
+    if now != was {
+        CARD_TIGHT.store(now, Ordering::Relaxed);
+        if now {
+            CARD_TIGHT_TIMES.fetch_add(1, Ordering::Relaxed);
+        }
+        if card_first_on() {
+            tracing::info!(
+                tight = now,
+                used_mb = used >> 20,
+                budget_mb = budget >> 20,
+                line = card_first_line(),
+                "card first (VEXPORT_CARD_FIRST): the card's memory {}",
+                if now { "is tight: no new card memory for what the CPU only writes, card blocks drain" } else { "has room again" }
+            );
+        }
+    }
+}
+
+/// Whether `bytes` of card memory the CPU maps may be made now for what the CPU only writes: card first on, the card
+/// not tight, and the bytes under the line with the margin, by the card's use as the system counts it now. Counted
+/// as turned down when not.
+pub(crate) fn card_first_room(bytes: u64) -> bool {
+    if !card_first_on() {
+        return false;
+    }
+    let fits = !card_first_tight()
+        && crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, used, ..]| budget > 0 && card_fits(budget, used, bytes, card_first_line(), card_first_margin()));
+    if !fits {
+        CARD_FIRST_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+        CARD_FIRST_REFUSED[1].fetch_add(bytes, Ordering::Relaxed);
+    }
+    fits
+}
+
+/// What card first places, by kind: blocks of texture staging, blocks of small upload buffers, blocks of small
+/// shared buffers, shared buffers of their own (over 4 MiB).
+pub(crate) const CARD_STAGING_BLOCKS: usize = 0;
+pub(crate) const CARD_UPLOAD_BLOCKS: usize = 1;
+pub(crate) const CARD_SHARED_BLOCKS: usize = 2;
+pub(crate) const CARD_SHARED_OWN: usize = 3;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+const CARD_KINDS: [&str; 4] =
+    ["blocks of texture staging", "blocks of upload buffers", "blocks of shared buffers", "shared buffers of their own"];
+/// Of each kind: bytes made in card memory since the start (each byte the PC's memory did not have to give), and
+/// bytes alive.
+static CARD_FIRST_MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static CARD_FIRST_ALIVE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Asked for and turned down since the start ([`card_first_room`]): how many, bytes.
+static CARD_FIRST_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `bytes` of `kind` were made in card memory for card first.
+pub(crate) fn card_first_made(kind: usize, bytes: u64) {
+    CARD_FIRST_MADE[kind].fetch_add(bytes, Ordering::Relaxed);
+    CARD_FIRST_ALIVE[kind].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// `bytes` of `kind` made for card first went.
+pub(crate) fn card_first_gone(kind: usize, bytes: u64) {
+    CARD_FIRST_ALIVE[kind].fetch_sub(bytes, Ordering::Relaxed);
+}
+
+/// The memory line's part of card first: empty while it is off and never placed anything.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn card_first_text() -> String {
+    let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let made: u64 = CARD_FIRST_MADE.iter().map(n).sum();
+    if !card_first_on() && made == 0 {
+        return String::new();
+    }
+    let kinds: Vec<String> = (0..CARD_KINDS.len())
+        .map(|k| format!("{} {} MB alive ({} MB made)", CARD_KINDS[k], n(&CARD_FIRST_ALIVE[k]) >> 20, n(&CARD_FIRST_MADE[k]) >> 20))
+        .collect();
+    format!(
+        "card first (VEXPORT_CARD_FIRST {}, line {} % of the card's budget less {} MB, {}; tight {} times): moved from the PC's \
+         memory into card memory the CPU maps {} MB alive ({} MB made since the start): {}; turned down {} ({} MB)",
+        if card_first_on() { "on" } else { "off" },
+        card_first_line(),
+        card_first_margin() >> 20,
+        if card_first_tight() { "tight now" } else { "room now" },
+        n(&CARD_TIGHT_TIMES),
+        CARD_FIRST_ALIVE.iter().map(n).sum::<u64>() >> 20,
+        made >> 20,
+        kinds.join(", "),
+        n(&CARD_FIRST_REFUSED[0]),
+        n(&CARD_FIRST_REFUSED[1]) >> 20,
+    )
+}
+
 /// The kinds whose rates the memory line gives ([`Rates`]).
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) const KINDS: usize = 7;
@@ -281,8 +451,12 @@ pub(crate) fn sample(card_shared: Option<u64>) {
 pub(crate) fn line_part() -> String {
     let rates = RATES.lock().unwrap_or_else(|e| e.into_inner()).take().describe();
     let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let card_first = match card_first_text() {
+        t if t.is_empty() => t,
+        t => format!("; {t}"),
+    };
     format!(
-        "{rates}; the PC budget (VEXPORT_PC_BUDGET {}, policy.rs PcBudget) since the start: let go sooner for it {} windows {} MB and {} \
+        "{rates}{card_first}; the PC budget (VEXPORT_PC_BUDGET {}, policy.rs PcBudget) since the start: let go sooner for it {} windows {} MB and {} \
          staging buffers {} MB; new staging for textures fetched ahead with the PC short asked for {}, refused {} ({} MB admitted, {} MB \
          refused, VEXPORT_PC_BUDGET_STAGING_MB_S {})",
         if on() { "on" } else { "off" },
@@ -334,6 +508,34 @@ mod tests {
         // A cap of 0 admits nothing.
         let mut c = Allowance::default();
         assert!(!admit_in(&mut c, 30_000, 4096, 0));
+    }
+
+    /// The line: 85 unless asked, never past 4 under the textures' line nor under 50.
+    #[test]
+    fn the_card_first_line_stays_under_the_textures() {
+        assert_eq!(line_of(None, 90), 85);
+        assert_eq!(line_of(Some(" 80 "), 90), 80);
+        assert_eq!(line_of(Some("95"), 90), 86);
+        assert_eq!(line_of(Some("10"), 90), 50);
+        assert_eq!(line_of(Some("x"), 97), 85);
+    }
+
+    /// Bytes fit with the margin under the line; the card is tight past the line and stays so until 5 under it.
+    #[test]
+    fn card_first_fits_under_the_line_and_waits_5_points_under_it_once_tight() {
+        let budget = 14_483 * MIB;
+        // 6.4 GB in use of 14.5: an 8 MiB block fits with 512 MB kept free under 85 %.
+        assert!(card_fits(budget, 6_400 * MIB, 8 * MIB, 85, 512 * MIB));
+        // 85 % is 12,310 MB: 11,800 + 8 + 512 is past it.
+        assert!(!card_fits(budget, 11_800 * MIB, 8 * MIB, 85, 512 * MIB));
+        assert!(card_fits(budget, 11_700 * MIB, 8 * MIB, 85, 512 * MIB));
+        assert!(!card_fits(0, 0, 1, 85, 0));
+        // Tight past 85 %, and still at 82 %; room again under 80 %.
+        assert!(!tight_after(false, 100, 85, 85));
+        assert!(tight_after(false, 100, 86, 85));
+        assert!(tight_after(true, 100, 82, 85));
+        assert!(tight_after(true, 100, 81, 85));
+        assert!(!tight_after(true, 100, 80, 85));
     }
 
     /// Unset or not a number: 64 MB a second; a number of MB as given; 0 none.

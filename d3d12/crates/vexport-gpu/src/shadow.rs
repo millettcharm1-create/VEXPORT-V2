@@ -7634,7 +7634,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             elide::made(&shadow);
             return Some(shadow);
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        // With `VEXPORT_CARD_FIRST`, a copy no CPU reads in card memory the CPU maps while the card has room.
+        let one_sided = !cards() || size < card_limits().0;
+        let unread = crate::memclass::card_first_shared_wanted(key.0, len, false, one_sided);
+        let (buffer, data) = crate::pool::small::card_first_shared(host()?, size, unread)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
@@ -8684,11 +8687,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return Some(shadow);
     }
     // In a block of shared buffers, which windows made later inside it may be placed over (`ro_windows`).
-    let placed = if ro_windows::roots() { host().and_then(|h| crate::pool::small::shared_in_block(&h.device, len)) } else { None };
+    // (With `VEXPORT_CARD_FIRST`, in card memory the CPU maps while the card has room: no CPU reads a window.)
+    let card_first = crate::memclass::card_first_shared_wanted(start, len, true, true);
+    let placed = if ro_windows::roots() {
+        host().and_then(|h| crate::pool::small::card_first_shared_in_block(&h.device, len, card_first))
+    } else {
+        None
+    };
     let (buffer, data, heap) = match placed {
         Some((buffer, data, heap, offset)) => (buffer, data, Some((heap, offset))),
         None => {
-            let (buffer, data) = host()?.shared_buffer(len)?;
+            let (buffer, data) = crate::pool::small::card_first_shared(host()?, len, card_first)?;
             (buffer, data, None)
         }
     };

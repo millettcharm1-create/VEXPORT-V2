@@ -83,6 +83,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+    // Card first (`VEXPORT_CARD_FIRST`): its blocks are the card's, not the PC's, so the PC's pressure leaves them;
+    // while the card is tight (or card first is off) none is kept empty, so they drain back as their pieces go.
+    crate::residency::budget::card_first_observe(memory);
+    let card_limit = card_first_spares(limit);
+    if let Ok(mut pool) = STAGING_CARD.try_lock() {
+        pool.reclaim(tick, card_limit, true);
+    }
+    small::room_card_first(tick, card_limit.min(small::KEPT));
     small::room(
         tick,
         if crate::residency::critical_commit() {
@@ -96,6 +104,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 pub(crate) mod small;
+
+/// Empty blocks of card first's pools kept: `limit` while it is on and the card has room, else none.
+fn card_first_spares(limit: usize) -> usize {
+    card_first_spares_of(crate::residency::budget::card_first_on(), crate::residency::budget::card_first_tight(), limit)
+}
+
+fn card_first_spares_of(on: bool, tight: bool, limit: usize) -> usize {
+    if on && !tight { limit } else { 0 }
+}
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
@@ -261,6 +278,9 @@ struct Pool<B> {
     let_go: u64,
     /// Its place in [`BLOCK_BYTES`] and [`LET_GO_BYTES`] ([`Pool::counted`]); [`NOT_COUNTED`]: none (tests).
     id: usize,
+    /// For a pool of card memory the CPU maps (`VEXPORT_CARD_FIRST`): its kind in `residency::budget`'s card-first
+    /// counts ([`Pool::card_first`]); [`NOT_COUNTED`]: not such a pool.
+    card: usize,
 }
 
 /// The pools whose blocks are counted for the memory line's rates (`crate::residency::budget`): blocks of
@@ -288,12 +308,29 @@ impl<B: Clone> Pool<B> {
 
     /// A pool whose blocks are `block` bytes.
     const fn with_block(most: usize, block: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, block, let_go: 0, id: NOT_COUNTED }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            block,
+            let_go: 0,
+            id: NOT_COUNTED,
+            card: NOT_COUNTED,
+        }
     }
 
     /// The same pool, its blocks counted at `id` of [`BLOCK_BYTES`] and [`LET_GO_BYTES`].
     const fn counted(mut self, id: usize) -> Pool<B> {
         self.id = id;
+        self
+    }
+
+    /// The same pool, its blocks card memory the CPU maps made for card first, counted as `kind` there
+    /// (`crate::residency::budget::card_first_made`), not with the PC's memory.
+    const fn card_first(mut self, kind: usize) -> Pool<B> {
+        self.card = kind;
         self
     }
 
@@ -389,6 +426,9 @@ impl<B: Clone> Pool<B> {
         if let Some(bytes) = BLOCK_BYTES.get(self.id) {
             bytes.fetch_add(self.block, Ordering::Relaxed);
         }
+        if self.card != NOT_COUNTED {
+            crate::residency::budget::card_first_made(self.card, self.block);
+        }
         i
     }
 
@@ -435,6 +475,9 @@ impl<B: Clone> Pool<B> {
                             bytes.fetch_sub(self.block, Ordering::Relaxed);
                             gone.fetch_add(self.block, Ordering::Relaxed);
                         }
+                        if self.card != NOT_COUNTED {
+                            crate::residency::budget::card_first_gone(self.card, self.block);
+                        }
                     }
                 }
             }
@@ -463,6 +506,11 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT).counted(COUNTED_TEXTURES));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT).counted(COUNTED_STAGING));
+/// Blocks of texture staging in card memory the CPU maps (`VEXPORT_CARD_FIRST`): looked in first while card first
+/// is on. The CPU only writes staging (zeros for a piece used again, then the detiled texels, `texture.rs`
+/// `Staging::detile`), and the card copies from it into the texture, from its own memory now.
+static STAGING_CARD: Mutex<Pool<Upload>> =
+    Mutex::new(Pool::new(STAGING_KEPT).card_first(crate::residency::budget::CARD_STAGING_BLOCKS));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -484,12 +532,12 @@ pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), staging.blocks() as u64 * (staging.block >> 20)]
 }
 
-/// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+/// Part of a block of mapped upload memory, back in its pool when dropped: [`STAGING`], or [`STAGING_CARD`] (`true`).
+pub(crate) struct StagingPiece(Piece, bool);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        lock(if self.1 { &STAGING_CARD } else { &STAGING }).give(self.0, now());
     }
 }
 
@@ -502,6 +550,23 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let block = staging_block();
+    // Card first: a piece of a card block if one has room or the card's budget has room for a new one; else the
+    // PC's, as before. (A new card block takes none of the PC's memory, so the PC's gates below do not ask.)
+    if crate::residency::budget::card_first_on() {
+        let mut pool = lock(&STAGING_CARD);
+        pool.sized(block);
+        if let Some((piece, memory, again)) = pool.take(bytes, 512, now(), || {
+            if !crate::residency::budget::card_first_room(block) {
+                return None;
+            }
+            let (buffer, data) = host.mapped_card_buffer(block, false)?;
+            crate::host::name(&buffer, || "staging of textures (a block in card memory the CPU maps, VEXPORT_CARD_FIRST)".into());
+            Some(Upload(buffer, data))
+        }) {
+            drop(pool);
+            return Some(handed(StagingPiece(piece, true), memory, piece, bytes, again));
+        }
+    }
     let mut pool = lock(&STAGING);
     pool.sized(block);
     let (piece, memory, again) = pool.take(bytes, 512, now(), || {
@@ -522,7 +587,11 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         Some(Upload(buffer, data))
     })?;
     drop(pool);
-    let owned = StagingPiece(piece);
+    Some(handed(StagingPiece(piece, false), memory, piece, bytes, again))
+}
+
+/// [`staging`]'s answer for `piece` of a block's `memory`: zeros where it was used before.
+fn handed(owned: StagingPiece, memory: Upload, piece: Piece, bytes: u64, again: bool) -> (StagingPiece, ID3D12Resource, u64, *mut u8) {
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
     if again {
@@ -531,7 +600,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    (owned, memory.0, piece.start, data)
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -863,6 +932,20 @@ mod tests {
         pool.reclaim(0, 1, true);
         assert_eq!((pool.blocks(), pool.unused()), (1, [B, 0]));
         assert_eq!(std::mem::take(&mut pool.let_go), 1);
+    }
+
+    /// Card first's empty blocks stay only while it is on and the card is not tight: else they go at the sweep.
+    #[test]
+    fn card_first_blocks_drain_while_the_card_is_tight() {
+        assert_eq!(card_first_spares_of(true, false, SPARE_KEPT), SPARE_KEPT);
+        assert_eq!(card_first_spares_of(true, true, SPARE_KEPT), 0);
+        assert_eq!(card_first_spares_of(false, false, SPARE_KEPT), 0);
+        // A card pool's blocks are counted as card first's, not the PC's.
+        let mut pool: Pool<u32> = Pool::with_block(1, 1 << 20).card_first(crate::residency::budget::CARD_STAGING_BLOCKS);
+        let (piece, _, _) = pool.take(4096, 512, 0, || Some(1)).unwrap();
+        pool.give_at(piece, 0);
+        pool.reclaim(0, 0, true);
+        assert_eq!(pool.blocks(), 0);
     }
 
     #[test]
