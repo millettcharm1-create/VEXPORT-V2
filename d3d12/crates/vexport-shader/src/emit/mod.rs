@@ -1364,6 +1364,7 @@ fn loops_wave(native: &NativeProgram) -> bool {
     let asked = TEST_LOOPS_WAVE.get();
     #[cfg(not(test))]
     let asked: Option<u8> = None;
+    #[cfg_attr(not(test), allow(clippy::unnecessary_literal_unwrap))]
     let mode = asked.unwrap_or_else(|| {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| match std::env::var("VEXPORT_LOOPS_WAVE").ok().as_deref().map(str::trim) {
