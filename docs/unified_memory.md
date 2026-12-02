@@ -297,6 +297,29 @@ Ideas not built yet, from the measurements and the sources above:
   made since the start, the turned-down askings and how often the card was tight. What a run should show: private
   bytes and "the PC's shared with the card" lower by about what card first holds alive, the card's use higher by
   the same, frame time no worse (detile into staging now writes across the bus).
+- Letting go of what title memory makes again, while the PC is short. Built, off by default, not measured yet:
+  `VEXPORT_DROP_REBUILDABLE` (policy.rs `DropRebuildable`, `residency/drop.rs`; the looks at the tables are
+  `shadow/rebuild.rs` and `texture/rebuild.rs`). Driving fast on a 32 GB PC the free memory fell under 1 GB, with
+  10,000+ page faults a frame, 5-7 fps and crashes under 1 GB free, while windows of title memory (~2.7 GB in 4 MiB
+  windows on a 1 MiB grid) and texture staging stayed until their idle time ran out. Both are caches: a window
+  nothing declared shaders to write is filled from title memory at its first refresh, and a staging buffer only
+  spares an upload (the texture on the card stays). With the switch, at each sweep after the usual letting go,
+  while free physical memory is under `VEXPORT_DROP_REBUILDABLE_FREE_MB` (2048), the windows and staging buffers the
+  usual sweep could let go but for their idle time (nothing holds them, unused 0.5 s and 4 frames) go oldest first,
+  of either kind, until the shortfall to the line and 512 MB more is let go or `VEXPORT_DROP_REBUILDABLE_MB` (1024)
+  is (as the age-ordered texture collectors of emulators do: yuzu's two-pass collection at an expected and a
+  critical line). Kept: windows shaders were declared to write (with `VEXPORT_WC_NO_BACK` and the GPU read-only
+  rules their bytes need not be in title memory), with a copy-back pending, in place, placed over another window, or
+  in card memory the CPU maps. The next use makes them again by the usual paths; the residency line counts, since
+  the start, by kind, what was let go here and what of it was made again, so a run shows whether it churns. The
+  card: while its use is 90 % of its budget or more, the card sides of windows not asked for in 2 s get
+  `D3D12_RESIDENCY_PRIORITY_MINIMUM` (`ID3D12Device1::SetResidencyPriority`), and `NORMAL` once asked for again, so
+  the system moves them out of the card's memory first. Nothing is evicted: `Evict` on a buffer a list later reads
+  without `MakeResident` is a device loss, and the title's lists name these by address. A buffer placed in a heap has
+  no residency of its own (its heap has), so such calls are refused and counted. `OfferVirtualMemory` /
+  `DiscardVirtualMemory` were looked at and not used: they offer pages the process allocated (reclaimed later, or
+  told discarded, `ERROR_BUSY`), while these copies are D3D12 heaps the driver maps and the card may read, whose
+  pages D3D12 says nothing about offering; letting the buffer go is the documented way.
 - Textures the title fills, in view memory behind the guard, are hashed whole when the guard saw no write to them:
   at every refresh in their first 64 frames (`HOT_FRAMES`), at their turn every eighth frame, and at every refresh
   for a while after a hash found a change the guard did not see (texture.rs `Staging::refresh_timed`). That hashing
@@ -642,6 +665,8 @@ Switches the audit found documented only in code comments:
 | `VEXPORT_CARD_FIRST` | texture staging, small upload buffers and shared buffers no CPU reads in card memory the CPU maps while the card has room (policy.rs `CardFirst`) | off |
 | `VEXPORT_CARD_FIRST_LINE` | with `VEXPORT_CARD_FIRST`, percent of the card's budget it fills up to (never past 4 under the textures' line) | 85 |
 | `VEXPORT_CARD_FIRST_MARGIN_MB` | with `VEXPORT_CARD_FIRST`, MB of the card's budget left free under that line | 512 |
+| `VEXPORT_DROP_REBUILDABLE_FREE_MB` | with `VEXPORT_DROP_REBUILDABLE`: under this much free physical memory, copies title memory makes again go oldest first | 2048 |
+| `VEXPORT_DROP_REBUILDABLE_MB` | with `VEXPORT_DROP_REBUILDABLE`: the most let go in one sweep (0: only the card part) | 1024 |
 
 ## Sources
 
@@ -662,3 +687,9 @@ Switches the audit found documented only in code comments:
 - [ID3D12PipelineLibrary (Microsoft)](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nn-d3d12-id3d12pipelinelibrary)
 - [Residency: budgets, and demotion to the PC's memory as a last resort (Microsoft)](https://learn.microsoft.com/windows/win32/direct3d12/residency)
 - [DXGI_QUERY_VIDEO_MEMORY_INFO (Microsoft)](https://learn.microsoft.com/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info)
+- [OfferVirtualMemory (Microsoft Learn)](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-offervirtualmemory)
+- [ReclaimVirtualMemory (Microsoft Learn)](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-reclaimvirtualmemory)
+- [Residency in Direct3D 12 (Microsoft Learn)](https://learn.microsoft.com/windows/win32/direct3d12/residency)
+- [ID3D12Device1::SetResidencyPriority (Microsoft Learn)](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device1-setresidencypriority)
+- [Advanced API performance: memory and resources (NVIDIA)](https://developer.nvidia.com/blog/advanced-api-performance-memory-and-resources)
+- [yuzu texture cache: two-pass collection (commit mirror)](https://git.morozoff.pro/aiden/yuzu/commit/9bc85dda5fce187e90cbca4644ebea17cc058d7f)

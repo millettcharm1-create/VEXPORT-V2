@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// A PC game's budget under pressure (`VEXPORT_PC_BUDGET`), and the memory line's rates by kind.
 pub(crate) mod budget;
+/// Letting go of host copies title memory makes again, oldest first, while the PC is short
+/// (`VEXPORT_DROP_REBUILDABLE`).
+pub(crate) mod drop;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const MIB: u64 = 1 << 20;
@@ -132,7 +135,7 @@ pub(crate) fn line() {
         "memory, the PC's (residency), since the start: {} looks a second apart, {} under pressure ({} of them with more than 4 GiB left to commit: \
          by physical memory alone), {} with less than 1.5 GiB left to commit; the least seen: {} MB of physical memory free, {} MB left to commit; \
          texture passes asked for {}, refused {} after a failed allocation and {} for the reserve; new staging buffers ahead asked for {}, refused {} \
-         and {}; allocations failed for want of memory {}; commit critical in {} of {} questions; now {} (VEXPORT_COMMIT_FLOOR: {}); {}",
+         and {}; allocations failed for want of memory {}; commit critical in {} of {} questions; now {} (VEXPORT_COMMIT_FLOOR: {}); {}; {}",
         n[SAID_LOOKS],
         n[SAID_PRESSURED],
         n[SAID_PRESSURED_PHYSICAL],
@@ -151,6 +154,7 @@ pub(crate) fn line() {
         if pressured() { "under pressure" } else { "not under pressure" },
         crate::resource::commit_floor_note(),
         budget::line_part(),
+        drop::line_part(),
     );
 }
 

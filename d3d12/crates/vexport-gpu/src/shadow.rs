@@ -320,6 +320,8 @@ pub(crate) mod elide;
 #[cfg(test)]
 mod ro_bar_tests;
 mod ro_windows;
+/// For `crate::residency::drop` (`VEXPORT_DROP_REBUILDABLE`).
+pub(crate) mod rebuild;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -8735,6 +8737,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         len,
         "loose memory copied to the host"
     );
+    // Made again after `VEXPORT_DROP_REBUILDABLE` let it go: counted (`crate::residency::drop`).
+    crate::residency::drop::window_made(start, len);
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     // (Only a window of one side, whose buffer is the one placed: what windows inside it would be placed over.)

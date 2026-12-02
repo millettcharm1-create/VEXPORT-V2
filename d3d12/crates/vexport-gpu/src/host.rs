@@ -535,6 +535,9 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    // With the PC still short after that, copies title memory makes again, oldest first; and the card sides of
+    // windows not used lately last in line for the card while it is short (`VEXPORT_DROP_REBUILDABLE`).
+    crate::residency::drop::sweep(memory);
     // What grew and what went since the last sweep, for the residency line's rates.
     #[cfg(feature = "diagnostics")]
     crate::residency::budget::sample(memory.map(|m| m[3]));

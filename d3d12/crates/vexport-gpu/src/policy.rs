@@ -158,6 +158,10 @@ pub(crate) enum Strategy {
     /// Host copies of mipped title textures take the card's memory only for the levels the title has filled (not
     /// all zero); the others stay without memory and read zeros, as they hold, until the title fills them.
     TextureLoadedLevels,
+    /// While the PC's free memory is under a line, host copies title memory makes again (windows, texture staging)
+    /// go oldest first until the shortfall is let go; card sides of windows not used lately go last in line for the
+    /// card while it is short.
+    DropRebuildable,
 }
 
 /// One row of [`TABLE`].
@@ -176,7 +180,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 41] = [
+pub(crate) static TABLE: [Row; 42] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -546,6 +550,15 @@ pub(crate) static TABLE: [Row; 41] = [
         what: "a title texture the title places in memory and fills (2D, one layer, more than one level, VEXPORT_LEVELS_MIN_KB or more, on a card of tiled resources tier 2) is a reserved texture given the card's memory level by level (tiles.rs, as with VEXPORT_LEVELS_ON_DEMAND=1, which this turns on for the run), also when all its memory is mapped and its own; and a level the title holds whose bytes are all zero at the detiling (mapped, not loaded yet) gets no tiles: unbacked it reads zeros, the bytes it holds, so no view is moved for it (tiles.rs Tiled::uploaded_on, empty). Its tiles come at the first upload after the title fills it, in the submission-time step ahead of the copy, as for any level on demand; tiles are not taken back while the host copy lives (texture.rs Staging::zero_levels, detile; resource.rs hosted). The reserved kind is decided when a host copy is made, the empty levels at each detiling, so VEXPORT_AB switches the second by turns and the first only for copies made after. With or without it the memory lines count the host texture bytes of levels found all zero at their last upload (resource.rs UNLOADED), and the tiles line the bytes left without tiles for it",
         measured: "not measured yet. Reported by another port of the same title (victory-fork): more than half its texture memory was for levels the game had not loaded yet; whether such levels are zeros or old bytes in this title is not measured yet",
     },
+    Row {
+        strategy: Strategy::DropRebuildable,
+        switch: "VEXPORT_DROP_REBUILDABLE",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "at each sweep (host.rs sweep, once a second, after the usual letting go), while the PC's free physical memory is under VEXPORT_DROP_REBUILDABLE_FREE_MB (2048): of the windows of title memory outside buffers and the staging buffers of textures that the usual sweep could let go but for their idle time (nothing holds them; unused 0.5 s and 4 frames), those used longest ago go first, whatever the kind, until the shortfall to the line and 512 MB more is let go or VEXPORT_DROP_REBUILDABLE_MB (1024) is; windows shaders were declared to write, with a copy-back pending, in place, placed over another or in card memory the CPU maps stay. The next use makes them again from title memory by the usual paths, counted on the residency line (bytes let go and made again, by kind). While the card's use is 90 % of its budget or more, the card sides of windows not asked for in 2 s get D3D12_RESIDENCY_PRIORITY_MINIMUM, and NORMAL again once asked for; nothing is evicted (residency/drop.rs, shadow/rebuild.rs, texture/rebuild.rs; asked at each sweep, so VEXPORT_AB switches it by turns)",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -802,6 +815,16 @@ mod tests {
             ("VEXPORT_TEXTURE_LOADED_LEVELS", false, None, super::Job::Placement)
         );
         assert!(row.measured.starts_with("not measured yet"));
+    }
+
+    /// Letting go of what title memory makes again: off until a run shows it pays.
+    #[test]
+    fn the_drop_rebuildable_row() {
+        let row = &TABLE[Strategy::DropRebuildable as usize];
+        assert_eq!(
+            (row.switch, row.on_by_default, row.class, row.job, row.measured),
+            ("VEXPORT_DROP_REBUILDABLE", false, None, super::Job::Placement, "not measured yet")
+        );
     }
 
     /// Unset is the default; `0` is off; anything else is on.

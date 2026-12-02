@@ -16,6 +16,8 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+/// For `crate::residency::drop` (`VEXPORT_DROP_REBUILDABLE`).
+pub(crate) mod rebuild;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -3098,6 +3100,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     }
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    // Made again after `VEXPORT_DROP_REBUILDABLE` let the last one go: counted (`crate::residency::drop`).
+    crate::residency::drop::staging_made(resource as usize, total);
     let s = Arc::new(Staging {
         buffer,
         base,
