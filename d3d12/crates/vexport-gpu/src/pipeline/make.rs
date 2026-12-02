@@ -191,6 +191,11 @@ impl Pending {
         &self.key
     }
 
+    /// Whether a worker has finished with it (made, or refused): `super::ahead`'s let-go leaves one in the making.
+    pub(super) fn made_yet(&self) -> bool {
+        self.made.get().is_some()
+    }
+
     fn make(&self) {
         self.make_with(|| {
             let began = Instant::now();

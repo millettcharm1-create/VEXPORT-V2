@@ -27,6 +27,13 @@
 //! containers of the early ones), and the workers busy from the start, beside
 //! the title's loading, as they would be a little later anyway. Not run in
 //! the title yet.
+//!
+//! Two bounds, both off by default (`crate::policy`): `VEXPORT_PIPELINES_AHEAD_CAP` makes at most
+//! `VEXPORT_PIPELINES_AHEAD_MOST` of the list ahead, in the book's order; `VEXPORT_PIPELINES_AHEAD_LET_GO` lets
+//! go, after `VEXPORT_PIPELINES_AHEAD_LET_GO_S`, those the title has not created by then ([`let_go`]). The book does
+//! not say which area of the world a pipeline is drawn in, so "only the current area's" cannot be chosen from it
+//! yet. The title's own host pipelines are not let go: a list may have one bound, D3D12 does not hold a reference
+//! for the list, and `make::Pending` keeps its host pipeline in a cell that is set once.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,8 +52,93 @@ static READY: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 /// Keys the title created before the thread got to them: not made twice.
 static CREATED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// Rebuilt and handed to the workers; given to the title; keys that did not
-/// match the book's.
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// match the book's; left out past the cap (`VEXPORT_PIPELINES_AHEAD_CAP`);
+/// let go unclaimed (`VEXPORT_PIPELINES_AHEAD_LET_GO`).
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// For the memory line: [`COUNTS`] (handed out, given to the title, not matching, left out past the cap, let go)
+/// and the pipelines made ahead that wait for the title now.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn counts() -> [u64; 6] {
+    let waiting = READY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |r| r.len() as u64);
+    let c = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    [c[0], c[1], c[2], c[3], c[4], waiting]
+}
+
+/// `VEXPORT_PIPELINES_AHEAD_MOST` with `VEXPORT_PIPELINES_AHEAD_CAP` on: how many of the early list are made ahead
+/// (1500 unless set; 0 is none). The early list is the title pipelines any earlier run drew with: 2,474 to 4,448 in
+/// the sessions of 2026-11-29/30, and with them 4,800-5,000 host pipelines alive on the 32 GB test PC; what each
+/// holds in the driver is not measured yet. Without the switch: no cap.
+fn ahead_most() -> usize {
+    if !crate::policy::on(crate::policy::Strategy::PipelinesAheadCap) {
+        return usize::MAX;
+    }
+    ahead_most_of(std::env::var("VEXPORT_PIPELINES_AHEAD_MOST").ok().as_deref())
+}
+
+fn ahead_most_of(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(1500)
+}
+
+/// `VEXPORT_PIPELINES_AHEAD_LET_GO_S`: seconds after the pipelines were handed out at which those the title has not
+/// created go (180 unless set; 30 to 3600).
+fn let_go_secs(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(180u64).clamp(30, 3600)
+}
+
+/// With `VEXPORT_PIPELINES_AHEAD_LET_GO` on, on the ahead thread: waits the let-go time, then lets go every
+/// pipeline made ahead that the title has not created and that a worker has finished with, and looks again every
+/// 30 s for those still in the making, until none is left to let go. One known to take long
+/// (`library::slow`) is kept unless `VEXPORT_PIPELINES_AHEAD_LET_GO_SLOW=1`: on NVIDIA such a pipeline is not in the
+/// pipeline library, so making it again is a compile of seconds.
+///
+/// Safe to drop: a pipeline in [`READY`] has been given to nobody. [`ahead_or`] takes it out of the table under the
+/// lock before the title gets it, only the title's pipelines are bound in lists, and a worker making it holds its
+/// own reference. A title creation after this finds nothing ready and makes its pipeline as without the switch.
+fn let_go() {
+    if !crate::policy::on(crate::policy::Strategy::PipelinesAheadLetGo) {
+        return;
+    }
+    let secs = let_go_secs(std::env::var("VEXPORT_PIPELINES_AHEAD_LET_GO_S").ok().as_deref());
+    let slow_too = crate::switch::on("VEXPORT_PIPELINES_AHEAD_LET_GO_SLOW");
+    std::thread::sleep(std::time::Duration::from_secs(secs));
+    loop {
+        let (gone, making) = {
+            let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ready) = ready.as_mut() else { return };
+            let mut gone = Vec::new();
+            let mut making = 0usize;
+            ready.retain(|key, p| {
+                if !slow_too && super::library::slow(key) {
+                    return true;
+                }
+                if !p.made_yet() {
+                    making += 1;
+                    return true;
+                }
+                gone.push(p.clone());
+                false
+            });
+            (gone, making)
+        };
+        let n = gone.len() as u64;
+        // The host pipelines are released here, outside the lock.
+        drop(gone);
+        if n > 0 {
+            let all = COUNTS[4].fetch_add(n, Ordering::Relaxed) + n;
+            tracing::info!(
+                let_go = n,
+                so_far = all,
+                still_in_the_making = making,
+                "pipelines made ahead that the title has not created let go (VEXPORT_PIPELINES_AHEAD_LET_GO)"
+            );
+        }
+        if making == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
 
 /// Every host pipeline the title holds, by key: a title pipeline created again
 /// with the same key (shaders and graphics state) is given the one there is,
@@ -107,7 +199,13 @@ pub(super) fn begin() {
             let began = std::time::Instant::now();
             let rebuilt = super::known::rebuild(&dir, &keys);
             let read_ms = began.elapsed().as_millis();
+            let most = ahead_most();
             for (key, shaders, graphics) in rebuilt {
+                // (`VEXPORT_PIPELINES_AHEAD_CAP`) In the book's order: the title's loading's first.
+                if COUNTS[0].load(Ordering::Relaxed) as usize >= most {
+                    COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 if shaders.is_empty() {
                     continue;
                 }
@@ -131,9 +229,11 @@ pub(super) fn begin() {
                 listed = keys.len(),
                 handed_to_the_workers = COUNTS[0].load(Ordering::Relaxed),
                 not_matching_the_book = COUNTS[2].load(Ordering::Relaxed),
+                left_out_past_the_cap = COUNTS[3].load(Ordering::Relaxed),
                 read_ms,
                 "pipelines made ahead of the title's creating them, from the book (VEXPORT_PIPELINES_AHEAD=1)"
             );
+            let_go();
         });
     });
 }
@@ -191,6 +291,17 @@ mod tests {
         drop((first, again));
         let anew = super::take(make());
         assert_eq!(Arc::strong_count(&anew), 1, "a new one: the first was let go");
+    }
+
+    /// (`VEXPORT_PIPELINES_AHEAD_CAP`, `VEXPORT_PIPELINES_AHEAD_LET_GO`) Their numbers, unset and set.
+    #[test]
+    fn the_ahead_bounds_are_read_within_their_limits() {
+        assert_eq!(super::ahead_most_of(None), 1500);
+        assert_eq!(super::ahead_most_of(Some(" 800 ")), 800);
+        assert_eq!(super::ahead_most_of(Some("0")), 0);
+        assert_eq!(super::let_go_secs(None), 180);
+        assert_eq!(super::let_go_secs(Some("5")), 30);
+        assert_eq!(super::let_go_secs(Some("100000")), 3600);
     }
 
     /// A compute pipeline written down as the book writes it is rebuilt with

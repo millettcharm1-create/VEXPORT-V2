@@ -333,6 +333,17 @@ fn lines(stands: &[Stand]) -> [String; 2] {
     [first, second]
 }
 
+/// The bytes alive now by where they lie: the card's own, the card's the CPU maps, the PC's shared with the card,
+/// inside blocks or title memory, made without memory (the order of [`LIES`]). For the estimate of what the
+/// driver holds (`crate::copystat`).
+pub(crate) fn alive_by_place() -> [u64; 5] {
+    let mut by = [0u64; 5];
+    for s in stands() {
+        by[s.3] += s.4[1];
+    }
+    by
+}
+
 /// Logs the two lines, with the memory lines.
 pub(crate) fn log() {
     for line in lines(&stands()) {

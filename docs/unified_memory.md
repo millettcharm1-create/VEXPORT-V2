@@ -441,6 +441,38 @@ Ideas not built yet, from the measurements and the sources above:
     and what it turned down by why. To measure: private MB and the frame time with and without; how much of the
     GPU read-only class is runs of committed sections is what the line's "not one run" says.
 
+- **The driver's own memory** (all three off; `policy.rs` `HostListCap`, `PipelinesAheadCap`, `PipelinesAheadLetGo`).
+  On the 32 GB test PC (RTX 5070 Ti, 2026-12-01) the process reached 29-30 GB private, and about 10 GB of it no
+  memory line explained; free memory fell from 15.7 to 2.4 GB in the run's first minute. Suspected, not measured
+  yet: the driver's memory behind ~1,700 host lists (each a command allocator, which never gives back the most it
+  once recorded) and ~4,800-5,000 host pipelines (with the launcher's `VEXPORT_PIPELINES_AHEAD=1`, every pipeline
+  any earlier run drew is made at the start). Each memory line (diagnostics builds) now says "memory the driver
+  holds (estimate)": private bytes less the title's heaps (from the last walk of the map, so unknown before the
+  first: `VEXPORT_MEMORY_MAP_EVERY=1`), our own allocations and what the census counts in the PC's memory; with
+  it host lists alive, idle, closed waiting, spare preludes and pipelines made ahead, handed out, given to the
+  title, left out and let go. It assumes upload and read-back heaps are committed to the process and BAR and card
+  memory are not (not measured yet).
+  - `VEXPORT_HOST_LIST_CAP` (`list.rs` `recycle`, `over_cap`): past `VEXPORT_HOST_LIST_CAP_N` (1024) host lists
+    alive, one whose submission has run is let go with its allocator instead of waiting idle (up to 512 idle and
+    96 closed before), and the idle ones put by longest ago go first. Title lists and lists in flight keep theirs;
+    the cap bounds the spares. Of the ~1,700: some 632 are the title's own lists, made at its start (run 69).
+  - `VEXPORT_PIPELINES_AHEAD_CAP` (`pipeline/ahead.rs` `begin`): at most `VEXPORT_PIPELINES_AHEAD_MOST` (1500) of
+    the early list made ahead, in the book's order (the order the title first created them). The book does not
+    say which area a pipeline is drawn in, so "the current area's only" cannot be picked from it yet.
+  - `VEXPORT_PIPELINES_AHEAD_LET_GO` (`pipeline/ahead.rs` `let_go`): `VEXPORT_PIPELINES_AHEAD_LET_GO_S` (180) after
+    they were handed out, those the title has not created go; a later creation makes its own, from the pipeline
+    library on disk or compiled again. Those known to take long stay (on NVIDIA they are not in the library)
+    unless `VEXPORT_PIPELINES_AHEAD_LET_GO_SLOW=1`. The title's own host pipelines are not retired: a list may have
+    one bound with no reference held for it, and a `Pending` sets its host pipeline once; retiring them would need
+    that cell made replaceable and the release put behind the submissions (`host::retire`).
+  - Outside reading: NVIDIA's DX12 Do's and Don'ts and Microsoft's documentation say allocators grow and never
+    shrink, to be pooled and reused; AMD's "Practical DX12" says hundreds of allocators is too many (recording
+    threads times frames in flight, plus a few). Another port (XCL) is said to have gone from 28.7 to 15-17 GB
+    after fixing out-of-memory during pipeline compilation; no public account of it was found.
+  - To measure: one run each with the switch on and off (A/B by turns cannot switch what is decided at the start),
+    comparing the estimate line, private bytes and free memory at the same minute, and the frame times; with the
+    list cap, also lists made per second (`host lists: N made by the host`).
+
 ## The audit of 2026-12-01 (issue #1 of this repository)
 
 An outside read-only audit of the unified-memory and Resizable BAR code, at commit `98c633f`. What was taken, and
@@ -573,3 +605,7 @@ Switches the audit found documented only in code comments:
 - [Xenia memory architecture (third-party docs)](https://www.mintlify.com/emoose/xenia/architecture/memory)
 - [Coherent CPU/GPU memory emulation, Linux kernel list](https://lists.openwall.net/linux-kernel/2019/03/20/701)
 - [Improving GPU memory oversubscription performance (NVIDIA)](https://developer.nvidia.com/blog/improving-gpu-memory-oversubscription-performance/)
+- [DirectX 12 Do's and Don'ts (NVIDIA)](https://developer.nvidia.com/dx12-dos-and-donts)
+- [Recording command lists and bundles (Microsoft)](https://learn.microsoft.com/en-us/windows/win32/direct3d12/recording-command-lists-and-bundles)
+- [Practical DX12: programming model and hardware capabilities (AMD GPUOpen)](https://gpuopen.com/wp-content/uploads/2016/03/Practical_DX12_Programming_Model_and_Hardware_Capabilities.pdf)
+- [ID3D12PipelineLibrary (Microsoft)](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nn-d3d12-id3d12pipelinelibrary)

@@ -1707,6 +1707,12 @@ fn prelude_pool_of(value: Option<&str>) -> bool {
 /// Preludes no list holds ([`prelude_pool`]), each with when its allocator was made.
 static SPARE_PRELUDES: Mutex<Vec<ListPrelude>> = Mutex::new(Vec::new());
 
+/// For the memory line: preludes waiting in the pool now ([`SPARE_PRELUDES`]).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn spare_preludes() -> u64 {
+    SPARE_PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+}
+
 /// Preludes taken from the pool, given back to it, and let go past [`preludes_kept`], since the start.
 pub(crate) static PRELUDE_POOL_COUNTS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];

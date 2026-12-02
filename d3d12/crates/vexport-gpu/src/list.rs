@@ -332,6 +332,68 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// `VEXPORT_HOST_LIST_CAP_N`: the most host lists alive before [`recycle`] lets go of the ones that have run
+/// instead of keeping them (`crate::policy::Strategy::HostListCap`): 1024 unless set, 128 to 65536.
+#[cfg(windows)]
+fn host_list_cap() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| host_list_cap_of(std::env::var("VEXPORT_HOST_LIST_CAP_N").ok().as_deref()))
+}
+
+/// [`host_list_cap`] for a value of `VEXPORT_HOST_LIST_CAP_N`.
+#[cfg(any(windows, test))]
+fn host_list_cap_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(1024u64).clamp(128, 65_536)
+}
+
+/// With `VEXPORT_HOST_LIST_CAP` on: whether more host lists are alive than [`host_list_cap`], so a list that has run
+/// goes instead of waiting idle. Each one kept holds a command allocator that never gives back the most its list
+/// ever recorded (Microsoft: allocators grow and do not shrink), and about 1,700 were alive on the 32 GB test PC
+/// (2026-12-01) beside ~10 GB of private memory nothing the runtime counts explains; what each holds in the driver
+/// is not measured yet.
+#[cfg(windows)]
+fn over_cap() -> bool {
+    crate::policy::on(crate::policy::Strategy::HostListCap)
+        && crate::host::ALIVE[0].load(std::sync::atomic::Ordering::Relaxed) > host_list_cap()
+}
+
+/// Since the start: host lists that had run let go by [`over_cap`] instead of kept (at their recycle, and idle
+/// ones put by longest ago).
+#[cfg(windows)]
+pub(crate) static CAP_LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the memory line: host lists waiting idle ([`IDLE`]) and waiting closed ([`IDLE_CLOSED`]) now, and those let
+/// go by the cap since the start ([`CAP_LET_GO`]).
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn pooled() -> [u64; 3] {
+    [
+        IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() as u64,
+        IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64,
+        CAP_LET_GO.load(std::sync::atomic::Ordering::Relaxed),
+    ]
+}
+
+/// With [`over_cap`]: the idle lists put by longest ago (the bottom of [`IDLE`], the surplus of a spike) let go
+/// until the count is under the cap or none is left idle. Their submissions have run, as every idle list's.
+#[cfg(windows)]
+fn trim_to_cap() {
+    if !over_cap() {
+        return;
+    }
+    let alive = crate::host::ALIVE[0].load(std::sync::atomic::Ordering::Relaxed);
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = (alive.saturating_sub(host_list_cap()) as usize).min(idle.0.len());
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+        gone
+    };
+    CAP_LET_GO.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // Released outside the lock.
+    drop(gone);
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -345,6 +407,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
+        // (`VEXPORT_HOST_LIST_CAP`) Past the cap a list that has run is let go here, as one the full pool turns
+        // away is, with its allocator.
+        if ran.contains(&i) && over_cap() {
+            CAP_LET_GO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
         // Reset and closed here for the line's next detaches ([`IDLE_CLOSED`]), while that pool wants some.
         if ran.contains(&i) && closed_ahead() && IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() < CLOSED_MOST {
             host.reset();
@@ -381,6 +449,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
     }
+    trim_to_cap();
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -3043,6 +3112,16 @@ mod tests {
         // (Exactly that old is not yet stale; the one just put by never is.)
         assert_eq!(stale([10_000, 40_000].into_iter(), 40_000, 30_000), 0);
         assert_eq!(stale(std::iter::empty(), 40_000, 30_000), 0);
+    }
+
+    /// (`VEXPORT_HOST_LIST_CAP`) The cap is 1024 unless set, and kept between 128 and 65536.
+    #[test]
+    fn the_host_list_cap_is_read_within_its_bounds() {
+        assert_eq!(host_list_cap_of(None), 1024);
+        assert_eq!(host_list_cap_of(Some(" 600 ")), 600);
+        assert_eq!(host_list_cap_of(Some("1")), 128);
+        assert_eq!(host_list_cap_of(Some("1000000")), 65_536);
+        assert_eq!(host_list_cap_of(Some("many")), 1024);
     }
 
     /// After edsuuu/VI-BR-PORT 7377418.

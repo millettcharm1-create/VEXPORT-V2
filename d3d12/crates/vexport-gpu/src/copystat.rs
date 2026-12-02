@@ -696,6 +696,9 @@ fn log_memory_map() {
         .filter(|&k| committed[k] > 0)
         .map(|k| format!("{} {} MB ({} MB in memory)", KINDS[k], committed[k] >> 20, present[k] >> 20))
         .collect();
+    // For the driver's estimate on every memory line after this walk ([`log_driver_estimate`]).
+    TITLE_HEAPS.store(committed[0], Relaxed);
+    TITLE_HEAPS_WALKS.fetch_add(1, Relaxed);
     tracing::info!(
         "memory map ({} regions, {} ms): {}",
         regions.len(),
@@ -739,6 +742,60 @@ fn log_memory_map() {
         biggest.len(),
         groups.len(),
         biggest.join("; ")
+    );
+}
+
+/// The title's own private memory (its heaps at console addresses) as the last walk of the map found it
+/// ([`log_memory_map`]), and how many walks there were: the estimate of what the driver holds takes it out of the
+/// process's private bytes.
+static TITLE_HEAPS: AtomicU64 = AtomicU64::new(0);
+static TITLE_HEAPS_WALKS: AtomicU64 = AtomicU64::new(0);
+
+/// What of the process's private memory nothing the runtime counts explains, after the counts it has:
+/// `private - title heaps - our own allocations - what the device holds in the PC's memory`, the rest being mostly
+/// the driver's own (its pipelines, command allocators and lists, descriptor heaps, its shader compiler's memory,
+/// the graphics runtime's heaps), with what else is not counted (stacks, the C runtime's and other libraries'
+/// heaps, our own VirtualAlloc'd blocks: snapshot buffers and the like).
+///
+/// Why: on the 32 GB test PC (RTX 5070 Ti, 2026-12-01) the process reached 29-30 GB private and some 10 GB were not
+/// explained by any line, beside ~1,700 host lists and ~4,800-5,000 host pipelines; this puts a number on it at every
+/// line, with the counts that may stand for it (host lists, spare preludes, pipelines made ahead), so a run with
+/// `VEXPORT_HOST_LIST_CAP` or `VEXPORT_PIPELINES_AHEAD_LET_GO` shows what they save.
+///
+/// What it rests on, not measured yet: that upload and read-back heaps (the census's "PC's memory shared with the
+/// card") are committed to the process, and that memory in the card the CPU maps and the card's own are not. If
+/// the first is wrong the estimate is that much too low; the line gives each part so it can be taken apart. Until
+/// the first walk of the map (every sixth memory line; `VEXPORT_MEMORY_MAP_EVERY=1`: every line) the title's heaps
+/// are not known and the line says so.
+fn log_driver_estimate(private: u64) {
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
+    let walks = TITLE_HEAPS_WALKS.load(Relaxed);
+    let title = TITLE_HEAPS.load(Relaxed);
+    let own: u64 = (0..4).map(owned).fold(0u64, u64::wrapping_add);
+    let device = crate::census::alive_by_place();
+    let counted = title.saturating_add(own).saturating_add(device[2]);
+    let lists = crate::host::ALIVE[0].load(Relaxed);
+    let [idle, closed, cap_let_go] = crate::list::pooled();
+    let ahead = crate::pipeline::ahead_counts();
+    let estimate = if walks == 0 {
+        "not known before the first walk of the map".to_owned()
+    } else {
+        format!("{:.0} MB", mb(private.saturating_sub(counted)))
+    };
+    tracing::info!(
+        "memory the driver holds (estimate): {estimate} = {:.0} MB private - {:.0} MB the title's heaps (walks of the map: {walks})          - {:.0} MB our own allocations - {:.0} MB the device holds in the PC's memory (census; beside it {:.0} MB in card memory          the CPU maps, {:.0} MB in the card's own, not private); host lists: {lists} alive, {idle} idle, {closed} closed waiting,          the rest held by title lists or in flight, {} spare preludes, {cap_let_go} let go by VEXPORT_HOST_LIST_CAP since the start;          pipelines made ahead: {} handed to the workers, {} given to the title, {} left out by VEXPORT_PIPELINES_AHEAD_CAP, {} let go          by VEXPORT_PIPELINES_AHEAD_LET_GO, {} waiting for the title",
+        mb(private),
+        mb(title),
+        mb(own),
+        mb(device[2]),
+        mb(device[1]),
+        mb(device[0]),
+        crate::host::spare_preludes(),
+        ahead[0],
+        ahead[1],
+        ahead[3],
+        ahead[4],
+        ahead[5],
     );
 }
 
@@ -906,6 +963,7 @@ fn log_memory() {
     // Title memory the card reads where it lies against what is still copied (`VEXPORT_TITLE_ONE_COPY`,
     // inplace/one_copy.rs): said with or without the switch, so a run off gives the bytes to compare.
     tracing::info!("memory, {}", crate::inplace::one_copy_line());
+    log_driver_estimate(private);
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VEXPORT_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()

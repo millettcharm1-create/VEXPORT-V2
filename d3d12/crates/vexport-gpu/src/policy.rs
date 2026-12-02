@@ -145,6 +145,13 @@ pub(crate) enum Strategy {
     /// read by the card where it lies, through a heap opened on the section: one copy, not a title copy and a host
     /// copy.
     TitleOneCopy,
+    /// Host lists that have run are kept for reuse only while fewer than a cap are alive; past it they are let go
+    /// with their command allocators.
+    HostListCap,
+    /// At most so many pipelines are made ahead from the book, in the book's order.
+    PipelinesAheadCap,
+    /// Pipelines made ahead that the title has not created after a while are let go.
+    PipelinesAheadLetGo,
 }
 
 /// One row of [`TABLE`].
@@ -163,7 +170,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 36] = [
+pub(crate) static TABLE: [Row; 39] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -488,6 +495,33 @@ pub(crate) static TABLE: [Row; 36] = [
         what: "the title's physical-page sections (xmem.rs XMemAllocatePhysicalPages, whole_sections) are made with SEC_COMMIT on Windows too (the whole section charged to the commit limit when made, RAM only when touched; reserved as before where the charge is refused), so the card can open one as a heap (OpenExistingHeapFromFileMapping: the heap is the section, it locks nothing). A new window or title buffer copy wholly GPU read-only (crate::memclass) that is one run of a view of such a section is then a buffer placed at the view's offset in the section's heap (inplace/one_copy.rs one_copy_for; inplace.rs place_in_pool): no host copy, no refresh, no guard, no copy-back; the title's CPU writes are in what the card reads at its next submission, as on the console. Only with VEXPORT_GPU_READ_ONLY_NO_BACK on (shader writes over such memory are never copied back); the big title buffers that get a side in the card's memory only with the switch at 2 (they are then read across the bus at every use); everything else is copied as before (private memory, scattered pages, other classes). Remaps and frees let it go as the page pool's placements are let go (inplace.rs title_memory_freeing). The sections' kind is decided once at the start (ever_on); which copies are placed is decided when each is made, so VEXPORT_AB switches only copies made after. The one-copy line (with the memory lines in diagnostics builds; with the in-place line every 10 s otherwise) gives MB served in place against MB still copied",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::HostListCap,
+        switch: "VEXPORT_HOST_LIST_CAP",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "a host list (a command allocator and a command list of the driver's) whose submission has run is kept for the next one (list.rs IDLE, up to 512, and IDLE_CLOSED, up to 96) only while fewer than VEXPORT_HOST_LIST_CAP_N (1024; 128 to 65536) host lists are alive; past it the list is let go at once with its allocator, and the idle ones put by longest ago go first until the count is under the cap. An allocator never gives back what its list once recorded, so every list kept holds the most it ever took. Title lists and lists in flight are not bounded (each title list holds one host list for its next reset); the cap bounds the spares. What it costs: lists made anew when a burst wants more than the cap left spare (list.rs recycle, over_cap; asked at each recycle, so VEXPORT_AB switches it by turns; the memory line of host lists says alive, idle, closed, spare preludes and let go by the cap)",
+        measured: "not measured yet. Before it: about 1,700 host lists alive on the 32 GB RTX 5070 Ti (2026-12-01), with some 10 GB of private memory nothing the runtime counts explains; 632 of them are made by the title at its start (run 69), 0.68 MB of private memory each when made",
+    },
+    Row {
+        strategy: Strategy::PipelinesAheadCap,
+        switch: "VEXPORT_PIPELINES_AHEAD_CAP",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "with VEXPORT_PIPELINES_AHEAD=1, at most VEXPORT_PIPELINES_AHEAD_MOST (1500) pipelines of the early list are rebuilt from the book and handed to the workers at the start, in the book's order (the order the title first created them in, so its loading's first); the rest are made as before, when the title creates them (pipeline/ahead.rs begin; decided once at the start, so VEXPORT_AB does not switch it)",
+        measured: "not measured yet. Before it: 4,800-5,000 host pipelines alive with the launcher's VEXPORT_PIPELINES_AHEAD=1 (2026-12-01); what a pipeline holds in the driver is not measured yet",
+    },
+    Row {
+        strategy: Strategy::PipelinesAheadLetGo,
+        switch: "VEXPORT_PIPELINES_AHEAD_LET_GO",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "with VEXPORT_PIPELINES_AHEAD=1, a pipeline made ahead that the title has not created VEXPORT_PIPELINES_AHEAD_LET_GO_S (180; 30 to 3600) seconds after the ahead thread handed them out is let go, with its host pipeline (nothing bound it: only the title's own pipelines are bound, and those are taken out of the ahead table when created); when the title creates it later, it is made as without the switch (loaded from the pipeline library on disk in milliseconds, or compiled again). Those known to take long (slow-pipelines.txt; on NVIDIA none of them is in the library, their static samplers) are kept unless VEXPORT_PIPELINES_AHEAD_LET_GO_SLOW=1. The title's own host pipelines are never let go here (pipeline/ahead.rs let_go; decided by the ahead thread at its sweeps, so VEXPORT_AB does not switch it)",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -709,6 +743,20 @@ mod tests {
             (row.switch, row.on_by_default, row.class, row.job, row.measured),
             ("VEXPORT_TITLE_ONE_COPY", false, Some(crate::memclass::Class::GpuReadOnly), super::Job::Placement, "not measured yet")
         );
+    }
+
+    /// The driver's memory: all three off until a run says.
+    #[test]
+    fn the_driver_memory_rows() {
+        for (strategy, switch) in [
+            (Strategy::HostListCap, "VEXPORT_HOST_LIST_CAP"),
+            (Strategy::PipelinesAheadCap, "VEXPORT_PIPELINES_AHEAD_CAP"),
+            (Strategy::PipelinesAheadLetGo, "VEXPORT_PIPELINES_AHEAD_LET_GO"),
+        ] {
+            let row = &TABLE[strategy as usize];
+            assert_eq!((row.switch, row.on_by_default, row.class, row.job), (switch, false, None, super::Job::Placement));
+            assert!(row.measured.starts_with("not measured yet"), "{switch}");
+        }
     }
 
     /// Unset is the default; `0` is off; anything else is on.
