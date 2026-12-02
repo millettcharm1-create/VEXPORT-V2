@@ -317,6 +317,8 @@ impl CopiedState {
 }
 
 pub(crate) mod elide;
+#[cfg(test)]
+mod ro_bar_tests;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -400,6 +402,10 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// With `crate::policy::Strategy::GpuReadOnlyInBar`: a title buffer copy wholly in GPU read-only memory whose
+    /// one buffer lies in card memory the CPU maps ([`ro_bar_for`]): `data` is that mapping, only ever written, and
+    /// there is no CPU side. Shader writes declared over it are left out ([`Shadow::gpu_writes`]).
+    ro_bar: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -813,6 +819,10 @@ static CARD_FULL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The frame line of [`WINDOWS_MADE`] and [`CARD_FULL`]: where what shaders
 /// read of title memory lies. Nothing is said while there is nothing to say.
 pub(crate) fn window_line() {
+    let ro = ro_bar_text();
+    if !ro.is_empty() {
+        tracing::info!("{ro}");
+    }
     let n = |i: usize| WINDOWS_MADE[i].load(Ordering::Relaxed);
     let full = [0, 1].map(|i| CARD_FULL[i].load(Ordering::Relaxed));
     if n(0) + n(2) + n(4) + full[0] == 0 {
@@ -1022,6 +1032,22 @@ fn card_all() -> bool {
 /// [`card_for`] in the card's own memory; with `bar`, in card memory the CPU maps where it can be
 /// ([`card_bar_for`]), with its mapping.
 fn card_room_for(size: u64, bar: bool) -> Option<(ID3D12Resource, Option<usize>)> {
+    let host = card_room(size)?;
+    // (The same room on the card either way: such a side takes the place of one in the card's own memory.)
+    if bar && let Some((buffer, at)) = card_bar_for(host, size) {
+        return Some((buffer, Some(at)));
+    }
+    let buffer = host.uav_buffer(size);
+    if buffer.is_none() {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    }
+    buffer.map(|b| (b, None))
+}
+
+/// Room on the card for a side of a title buffer's copy of `size` bytes ([`card_room_for`]): the size is within
+/// [`card_limits`], the card's budget has room under its line and the copies made are under their most; if so, the
+/// bytes are counted in `CARD_BYTES` (the caller gives them back if it makes nothing) and the host is returned.
+fn card_room(size: u64) -> Option<&'static crate::host::Host> {
     if !cards() {
         return None;
     }
@@ -1074,15 +1100,126 @@ fn card_room_for(size: u64, bar: bool) -> Option<(ID3D12Resource, Option<usize>)
         CARD_FULL[1].fetch_add(size, Ordering::Relaxed);
         return None;
     }
-    // (The same room on the card either way: such a side takes the place of one in the card's own memory.)
-    if bar && let Some((buffer, at)) = card_bar_for(host, size) {
-        return Some((buffer, Some(at)));
-    }
-    let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
+    Some(host)
+}
+
+/// Whether a title buffer copy of `[start, start + len)`, `size` bytes as made, is to be one buffer in card memory
+/// the CPU maps ([`ro_bar_for`], `crate::policy::Strategy::GpuReadOnlyInBar`, `VEXPORT_GPU_READ_ONLY_IN_BAR`): the
+/// strategy is on now, the card has such memory apart from the PC's, the copy would get a side in the card's memory
+/// ([`cards`], [`card_limits`]' least size or more, or [`card_all`]), shader writes over GPU read-only memory are
+/// left out of the copy-back now (`VEXPORT_GPU_READ_ONLY_NO_BACK`), and all of it is GPU read-only title memory
+/// (`crate::memclass`). Decided once, when the copy is made: it keeps its kind for as long as it lives.
+fn gpu_ro_bar_wanted(start: u64, len: u64, size: u64) -> bool {
+    crate::policy::on(crate::policy::Strategy::GpuReadOnlyInBar)
+        && ro_bar_fits(
+            crate::placement::separate_card_memory(),
+            cards(),
+            size,
+            card_limits().0,
+            card_all(),
+            gpu_ro_no_back(),
+            crate::memclass::class_of(start, len),
+        )
+        && host().is_some_and(|h| h.mapped_card_memory())
+}
+
+/// [`gpu_ro_bar_wanted`] of what it asks, but the strategy and the card's answer: a card apart from the PC's memory
+/// (`separate`), copies with card sides (`cards`), a copy of `size` bytes that would get one (at least `least`, or
+/// every copy with `all`; under 1 GiB as [`card_room`] says), GPU read-only memory left out of the copy-back
+/// (`no_back`), and the memory's `class` wholly GPU read-only.
+fn ro_bar_fits(separate: bool, cards: bool, size: u64, least: u64, all: bool, no_back: bool, class: Option<crate::memclass::Class>) -> bool {
+    separate && cards && (size >= least || all) && size < 1 << 30 && no_back && class == Some(crate::memclass::Class::GpuReadOnly)
+}
+
+/// The most bytes of GPU read-only title buffer copies in card memory the CPU maps
+/// (`VEXPORT_GPU_READ_ONLY_IN_BAR_MB`; unset or 0: no cap of their own). They are counted with every other card side
+/// of a title buffer (`VEXPORT_CARD_BUFFERS_MB`, [`card_room`]) and made only under the same line of the card's
+/// budget: such a buffer takes the place of a side in the card's own memory, of the same size.
+fn ro_bar_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| match std::env::var("VEXPORT_GPU_READ_ONLY_IN_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        None | Some(0) => u64::MAX,
+        Some(mb) => mb << 20,
+    })
+}
+
+/// Of [`ro_bar_for`] ([`ro_bar`] names the places): copies made since the start and their bytes, copies turned
+/// down (no room under the cap, or the buffer could not be made), copies and bytes alive; and, since the last
+/// [`window_line`], bytes refreshes wrote into such copies and in how many writes.
+static RO_BAR: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The places of [`RO_BAR`].
+mod ro_bar {
+    pub(super) const MADE: usize = 0;
+    pub(super) const MADE_BYTES: usize = 1;
+    pub(super) const REFUSED: usize = 2;
+    pub(super) const ALIVE: usize = 3;
+    pub(super) const ALIVE_COPIES: usize = 4;
+    pub(super) const WRITTEN: usize = 5;
+    pub(super) const WRITES: usize = 6;
+}
+
+/// One buffer of `size` bytes in card memory the CPU maps for a GPU read-only title buffer copy
+/// ([`gpu_ro_bar_wanted`]), with its mapping, made under the card room a card side would take ([`card_room`]) and
+/// [`ro_bar_most`]; `None` (everything counted given back) where there is no room or it cannot be made: the caller
+/// makes the copy as before.
+fn ro_bar_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let host = card_room(size)?;
+    if !bar_room(&RO_BAR[ro_bar::ALIVE], size, ro_bar_most()) {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        RO_BAR[ro_bar::REFUSED].fetch_add(1, Ordering::Relaxed);
+        return None;
     }
-    buffer.map(|b| (b, None))
+    match host.mapped_card_buffer(size, true) {
+        Some((buffer, at)) if !at.is_null() => {
+            RO_BAR[ro_bar::MADE].fetch_add(1, Ordering::Relaxed);
+            RO_BAR[ro_bar::MADE_BYTES].fetch_add(size, Ordering::Relaxed);
+            RO_BAR[ro_bar::ALIVE_COPIES].fetch_add(1, Ordering::Relaxed);
+            Some((buffer, at))
+        }
+        _ => {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+            RO_BAR[ro_bar::ALIVE].fetch_sub(size, Ordering::Relaxed);
+            RO_BAR[ro_bar::REFUSED].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+/// A copy [`ro_bar_for`] made, of `size` bytes, is gone.
+fn ro_bar_gone(size: u64) {
+    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    RO_BAR[ro_bar::ALIVE].fetch_sub(size, Ordering::Relaxed);
+    RO_BAR[ro_bar::ALIVE_COPIES].fetch_sub(1, Ordering::Relaxed);
+}
+
+/// A refresh wrote `bytes` straight into a copy [`ro_bar_for`] made.
+fn ro_bar_written(bytes: u64) {
+    RO_BAR[ro_bar::WRITTEN].fetch_add(bytes, Ordering::Relaxed);
+    RO_BAR[ro_bar::WRITES].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The frame line's part of [`RO_BAR`] (what is counted since the last line is taken): empty while no copy was
+/// ever made so or turned down.
+fn ro_bar_text() -> String {
+    let n = |i: usize| RO_BAR[i].load(Ordering::Relaxed);
+    let written = RO_BAR[ro_bar::WRITTEN].swap(0, Ordering::Relaxed);
+    let writes = RO_BAR[ro_bar::WRITES].swap(0, Ordering::Relaxed);
+    if n(ro_bar::MADE) + n(ro_bar::REFUSED) == 0 {
+        return String::new();
+    }
+    format!(
+        "GPU read-only title buffer copies in card memory the CPU maps (VEXPORT_GPU_READ_ONLY_IN_BAR): {} alive ({} MB), {} made \
+         ({} MB) and {} turned down since the start; since the last line {:.1} MB written straight into them by refreshes \
+         in {} writes (no CPU side, nothing sent up on the card)",
+        n(ro_bar::ALIVE_COPIES),
+        n(ro_bar::ALIVE) >> 20,
+        n(ro_bar::MADE),
+        n(ro_bar::MADE_BYTES) >> 20,
+        n(ro_bar::REFUSED),
+        written as f64 / 1e6,
+        writes,
+    )
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -3890,6 +4027,9 @@ impl Drop for Shadow {
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
+        if self.ro_bar {
+            ro_bar_gone(self.len.next_multiple_of(PIECE as u64));
+        }
         if let Some(card) = &mut self.card {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
@@ -4589,6 +4729,7 @@ impl Shadow {
             elide_track: Mutex::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            ro_bar: false,
             place: None,
             forward: std::sync::OnceLock::new(),
             forward_ready: std::sync::atomic::AtomicBool::new(false),
@@ -4641,6 +4782,13 @@ impl Shadow {
         let len = len.min(self.left(address));
         // Counted by the console's class of the memory under it (`crate::memclass`).
         crate::memclass::declared(address, len);
+        // Wholly GPU read-only memory in card memory the CPU maps (`VEXPORT_GPU_READ_ONLY_IN_BAR`): the console's
+        // shaders cannot write it, and the mapping is never read, so nothing of it is kept, compared or copied back.
+        if self.ro_bar {
+            GPU_RO_DECLARED[0].fetch_add(len, Ordering::Relaxed);
+            GPU_RO_DECLARED[1].fetch_add(len, Ordering::Relaxed);
+            return;
+        }
         // The whole copy-back, off (`VEXPORT_COPYBACK=0`, [`copyback`]).
         if !copyback() {
             return;
@@ -4726,7 +4874,8 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        // (A copy in card memory the CPU maps of GPU read-only memory: its writes are left out, `Shadow::gpu_writes`.)
+        if self.place.is_some() || self.ro_bar {
             return;
         }
         let range = (address, address + len);
@@ -5893,7 +6042,8 @@ impl Shadow {
                 continue;
             }
             // Blocks kept open are compared (`crate::watch::keep`); the rest of the stretch as before.
-            let rest = if known && crate::watch::keep::any() { self.take_kept(at, next, title) } else { vec![(at, next)] };
+            // (Not in a copy in card memory the CPU maps: the compare reads the copy, and such a mapping is never read.)
+            let rest = if known && crate::watch::keep::any() && !self.ro_bar { self.take_kept(at, next, title) } else { vec![(at, next)] };
             for (at, next) in rest {
                 let bytes = (next - at) as u64;
                 if self.card.is_none() {
@@ -6009,6 +6159,12 @@ impl Shadow {
             });
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        }
+        if self.ro_bar && from < to {
+            // Written straight into card memory the CPU maps: out of the processor's write-combining buffers before
+            // the submission that reads them.
+            store_fence();
+            ro_bar_written((to - from) as u64);
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
@@ -6559,6 +6715,34 @@ impl Shadow {
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
+    }
+
+    /// A copy of GPU read-only title memory `[start, start + len)` made as [`ro_bar_for`] makes one
+    /// (`VEXPORT_GPU_READ_ONLY_IN_BAR`): one buffer, `data` its mapping, no CPU side. With `buffer` (`None`: `data` is
+    /// plain memory of the caller's and the copy is never let go) it is counted as a made one is, and let go.
+    pub(crate) fn ro_bar_for_test(start: u64, len: u64, buffer: Option<ID3D12Resource>, data: *mut u8) -> Arc<Shadow> {
+        let backed = buffer.is_some();
+        // SAFETY: an interface pointer nothing calls (only without a buffer).
+        let buffer = buffer.unwrap_or_else(|| unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) });
+        // SAFETY: a live buffer, if there is one.
+        let gpu = if backed { unsafe { buffer.GetGPUVirtualAddress() } } else { 0 };
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.ro_bar = true;
+        let shadow = Arc::new(shadow);
+        if backed {
+            let size = len.next_multiple_of(PIECE as u64);
+            CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+            RO_BAR[ro_bar::ALIVE].fetch_add(size, Ordering::Relaxed);
+            RO_BAR[ro_bar::ALIVE_COPIES].fetch_add(1, Ordering::Relaxed);
+        } else {
+            std::mem::forget(shadow.clone());
+        }
+        shadow
+    }
+
+    /// Whether the copy is one [`ro_bar_for`] makes.
+    pub(crate) fn ro_bar_for_tests(&self) -> bool {
+        self.ro_bar
     }
 
     /// What shaders wrote goes into title memory ([`put_changed`]).
@@ -7291,6 +7475,26 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
+        }
+        // GPU read-only, with `VEXPORT_GPU_READ_ONLY_IN_BAR`: one buffer in card memory the CPU maps, no CPU side.
+        if gpu_ro_bar_wanted(key.0, len, size)
+            && let Some((buffer, data)) = ro_bar_for(size)
+        {
+            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} GPU read-only, mapped on the card (VEXPORT_GPU_READ_ONLY_IN_BAR)", key.0));
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "a GPU read-only buffer's host copy is in card memory the CPU maps"
+            );
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.ro_bar = true;
+            let shadow = Arc::new(shadow);
+            entry.shadow = Some(shadow.clone());
+            drop(map);
+            elide::made(&shadow);
+            return Some(shadow);
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));

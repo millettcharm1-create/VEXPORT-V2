@@ -102,6 +102,10 @@ pub(crate) enum Strategy {
     /// With `VEXPORT_INPLACE` on, a title texture whose console layout is the host's row-major one (linear, one 2D
     /// level, one layer) is a texture placed over its title memory, read where it lies: no staging, no upload.
     InPlaceTextures,
+    /// A new big title buffer copy wholly in GPU read-only memory is one buffer in card memory the CPU maps: the
+    /// refresh writes title memory straight into it, with no CPU side, no copy on the card and nothing recorded for
+    /// it before a submission.
+    GpuReadOnlyInBar,
 }
 
 /// One row of [`TABLE`].
@@ -120,7 +124,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 22] = [
+pub(crate) static TABLE: [Row; 23] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -319,6 +323,15 @@ pub(crate) static TABLE: [Row; 22] = [
         what: "with VEXPORT_INPLACE on (1 or 2), a title texture the title fills whose console layout is the host's row-major one (linear, 2D, one level, one layer, one sample, not block-compressed, not a depth format, no other view in another format over it, starting on a 64 KiB line, rows of the same bytes and pitch as the host's row-major footprint) in private memory committed whole is a row-major cross-adapter texture placed in a heap opened over that memory (OpenExistingHeapFromAddress1), if the card samples such textures (CrossAdapterRowMajorTextureSupported): the card reads the title's bytes where they lie, so the title's CPU writes are seen at the next submission with no staging buffer, hash, detiling or upload, and the title's copies into it land in its memory (no zeros first, no copy-back). Every other texture keeps the staged path (inplace.rs texture_shape, rows_match, place_texture, texture_for; resource.rs in_place_copy; texture.rs upload_from, staging, unchanged, zeros; decided when a host copy is made, so VEXPORT_AB switches only copies made after)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::GpuReadOnlyInBar,
+        switch: "VEXPORT_GPU_READ_ONLY_IN_BAR",
+        class: Some(Class::GpuReadOnly),
+        job: Job::Placement,
+        on_by_default: false,
+        what: "a new title buffer copy wholly in GPU read-only memory that would get a side in the card's memory (cards(), card_limits' least size or more) is instead one buffer in card memory the CPU maps (D3D12_HEAP_TYPE_GPU_UPLOAD, resizable BAR), with no CPU side: a refresh copies what the title wrote straight from title memory into it, one copy where there were two (title memory to the CPU side, and the CPU side to the card on the card, recorded by the submitting thread before each submission), and the copy is in no list of copies sent up (shadow.rs ro_bar_for, gpu_ro_bar_wanted, Shadow::copy_as). Same room as a card side (VEXPORT_CARD_BUFFERS_MB, the card budget's line); VEXPORT_GPU_READ_ONLY_IN_BAR_MB caps it (unset: no cap of its own). Only with VEXPORT_GPU_READ_ONLY_NO_BACK on when it is made; shader writes declared over such a copy are never copied back (the console cannot write GPU read-only memory) and the mapping is never read. What it gives up: as every copy with one side (windows, small title buffers), a refresh for the next submission writes the buffer that submissions in the air read; the title's CPU does not write what they still read, and the console's GPU cannot write such memory (decided when a copy is made, so VEXPORT_AB switches only copies made after)",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -468,6 +481,11 @@ mod tests {
         assert_eq!(
             (textures.switch, textures.on_by_default, textures.class, textures.job, textures.measured),
             ("VEXPORT_INPLACE_TEXTURES", false, None, super::Job::Placement, "not measured yet")
+        );
+        let ro_bar = &TABLE[Strategy::GpuReadOnlyInBar as usize];
+        assert_eq!(
+            (ro_bar.switch, ro_bar.on_by_default, ro_bar.class, ro_bar.job, ro_bar.measured),
+            ("VEXPORT_GPU_READ_ONLY_IN_BAR", false, Some(crate::memclass::Class::GpuReadOnly), super::Job::Placement, "not measured yet")
         );
     }
 
