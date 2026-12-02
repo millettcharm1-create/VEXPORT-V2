@@ -155,6 +155,9 @@ pub(crate) enum Strategy {
     /// While the card's own budget has room, host buffers the CPU only writes (texture staging, small upload
     /// buffers, shared buffers of copies no CPU reads) go into card memory the CPU maps, not the PC's memory.
     CardFirst,
+    /// Host copies of mipped title textures take the card's memory only for the levels the title has filled (not
+    /// all zero); the others stay without memory and read zeros, as they hold, until the title fills them.
+    TextureLoadedLevels,
 }
 
 /// One row of [`TABLE`].
@@ -173,7 +176,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 40] = [
+pub(crate) static TABLE: [Row; 41] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -534,6 +537,15 @@ pub(crate) static TABLE: [Row; 40] = [
         what: "while the card's own budget has room (residency/budget.rs card_first_room: the card's use as QueryVideoMemoryInfo counts it, plus the new bytes, plus VEXPORT_CARD_FIRST_MARGIN_MB (512), under VEXPORT_CARD_FIRST_LINE percent of its budget (85; never past 4 under the textures' line)), host memory the CPU only writes is made in card memory the CPU maps (D3D12_HEAP_TYPE_GPU_UPLOAD, resizable BAR) instead of the PC's: blocks of texture staging (pool.rs staging: a pool of card blocks beside the PC's), blocks of small upload buffers (pool/small.rs: upload buffers of up to 4 MiB; upload memory is write-combined already, so the CPU's way of using it does not change), and shared buffers of host copies no CPU reads (memclass.rs card_first_shared_wanted, pool/small.rs card_first_shared): windows outside buffers (no shader is declared to write one, as VEXPORT_WINDOWS_BAR_MB already counts on) and title buffer copies wholly in GPU read-only memory while VEXPORT_GPU_READ_ONLY_NO_BACK is on and neither VEXPORT_GPU_READ_ONLY_SEND_CHANGED nor VEXPORT_GPU_READ_ONLY_UPLOAD_ONCE can be. What the CPU reads back (copies shaders write, compared and fetched on the CPU) stays the PC's. Once the card's use passes the line it is tight until it is 5 points under it again (looked at once a second, pool.rs room): no new card memory for these and no empty card block kept, so the blocks drain back as their pieces go and new pieces are the PC's; live buffers are not moved. Decided when a block or buffer is made, so VEXPORT_AB switches only those made after; the residency line counts the MB placed so, alive, and turned down",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::TextureLoadedLevels,
+        switch: "VEXPORT_TEXTURE_LOADED_LEVELS",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "a title texture the title places in memory and fills (2D, one layer, more than one level, VEXPORT_LEVELS_MIN_KB or more, on a card of tiled resources tier 2) is a reserved texture given the card's memory level by level (tiles.rs, as with VEXPORT_LEVELS_ON_DEMAND=1, which this turns on for the run), also when all its memory is mapped and its own; and a level the title holds whose bytes are all zero at the detiling (mapped, not loaded yet) gets no tiles: unbacked it reads zeros, the bytes it holds, so no view is moved for it (tiles.rs Tiled::uploaded_on, empty). Its tiles come at the first upload after the title fills it, in the submission-time step ahead of the copy, as for any level on demand; tiles are not taken back while the host copy lives (texture.rs Staging::zero_levels, detile; resource.rs hosted). The reserved kind is decided when a host copy is made, the empty levels at each detiling, so VEXPORT_AB switches the second by turns and the first only for copies made after. With or without it the memory lines count the host texture bytes of levels found all zero at their last upload (resource.rs UNLOADED), and the tiles line the bytes left without tiles for it",
+        measured: "not measured yet. Reported by another port of the same title (victory-fork): more than half its texture memory was for levels the game had not loaded yet; whether such levels are zeros or old bytes in this title is not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -779,6 +791,17 @@ mod tests {
             (row.switch, row.on_by_default, row.class, row.job, row.measured),
             ("VEXPORT_CARD_FIRST", false, None, super::Job::Placement, "not measured yet")
         );
+    }
+
+    /// Loaded levels changes where host textures live: off until a run shows it pays.
+    #[test]
+    fn the_loaded_levels_row() {
+        let row = &TABLE[Strategy::TextureLoadedLevels as usize];
+        assert_eq!(
+            (row.switch, row.on_by_default, row.class, row.job),
+            ("VEXPORT_TEXTURE_LOADED_LEVELS", false, None, super::Job::Placement)
+        );
+        assert!(row.measured.starts_with("not measured yet"));
     }
 
     /// Unset is the default; `0` is off; anything else is on.
