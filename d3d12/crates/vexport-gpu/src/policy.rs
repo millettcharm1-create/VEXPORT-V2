@@ -141,6 +141,13 @@ pub(crate) enum Strategy {
     GuardAliasRuns,
     /// An asking that guards view memory holds the guards' lock once, from its look at the range to its changes.
     GuardOneHold,
+    /// Host lists that have run are kept for reuse only while fewer than a cap are alive; past it they are let go
+    /// with their command allocators.
+    HostListCap,
+    /// At most so many pipelines are made ahead from the book, in the book's order.
+    PipelinesAheadCap,
+    /// Pipelines made ahead that the title has not created after a while are let go.
+    PipelinesAheadLetGo,
 }
 
 /// One row of [`TABLE`].
@@ -159,7 +166,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 35] = [
+pub(crate) static TABLE: [Row; 38] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -475,6 +482,33 @@ pub(crate) static TABLE: [Row; 35] = [
         what: "with renderer port #6, an asking of view memory that finds blocks written and no hole to look at keeps the guards' lock (shared) from its look at the range to the end of its changes of protection, instead of letting it go and taking it again: one wait behind a thread that holds or waits to hold the lock alone where there were two; what it looked at cannot change between (watch.rs guard, guard_shared; asked at each asking, so VEXPORT_AB switches it by turns)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::HostListCap,
+        switch: "VEXPORT_HOST_LIST_CAP",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "a host list (a command allocator and a command list of the driver's) whose submission has run is kept for the next one (list.rs IDLE, up to 512, and IDLE_CLOSED, up to 96) only while fewer than VEXPORT_HOST_LIST_CAP_N (1024; 128 to 65536) host lists are alive; past it the list is let go at once with its allocator, and the idle ones put by longest ago go first until the count is under the cap. An allocator never gives back what its list once recorded, so every list kept holds the most it ever took. Title lists and lists in flight are not bounded (each title list holds one host list for its next reset); the cap bounds the spares. What it costs: lists made anew when a burst wants more than the cap left spare (list.rs recycle, over_cap; asked at each recycle, so VEXPORT_AB switches it by turns; the memory line of host lists says alive, idle, closed, spare preludes and let go by the cap)",
+        measured: "not measured yet. Before it: about 1,700 host lists alive on the 32 GB RTX 5070 Ti (2026-12-01), with some 10 GB of private memory nothing the runtime counts explains; 632 of them are made by the title at its start (run 69), 0.68 MB of private memory each when made",
+    },
+    Row {
+        strategy: Strategy::PipelinesAheadCap,
+        switch: "VEXPORT_PIPELINES_AHEAD_CAP",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "with VEXPORT_PIPELINES_AHEAD=1, at most VEXPORT_PIPELINES_AHEAD_MOST (1500) pipelines of the early list are rebuilt from the book and handed to the workers at the start, in the book's order (the order the title first created them in, so its loading's first); the rest are made as before, when the title creates them (pipeline/ahead.rs begin; decided once at the start, so VEXPORT_AB does not switch it)",
+        measured: "not measured yet. Before it: 4,800-5,000 host pipelines alive with the launcher's VEXPORT_PIPELINES_AHEAD=1 (2026-12-01); what a pipeline holds in the driver is not measured yet",
+    },
+    Row {
+        strategy: Strategy::PipelinesAheadLetGo,
+        switch: "VEXPORT_PIPELINES_AHEAD_LET_GO",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "with VEXPORT_PIPELINES_AHEAD=1, a pipeline made ahead that the title has not created VEXPORT_PIPELINES_AHEAD_LET_GO_S (180; 30 to 3600) seconds after the ahead thread handed them out is let go, with its host pipeline (nothing bound it: only the title's own pipelines are bound, and those are taken out of the ahead table when created); when the title creates it later, it is made as without the switch (loaded from the pipeline library on disk in milliseconds, or compiled again). Those known to take long (slow-pipelines.txt; on NVIDIA none of them is in the library, their static samplers) are kept unless VEXPORT_PIPELINES_AHEAD_LET_GO_SLOW=1. The title's own host pipelines are never let go here (pipeline/ahead.rs let_go; decided by the ahead thread at its sweeps, so VEXPORT_AB does not switch it)",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -685,6 +719,20 @@ mod tests {
                 (row.switch, row.on_by_default, row.class, row.job, row.measured),
                 (switch, on, None, super::Job::Track, "not measured yet")
             );
+        }
+    }
+
+    /// The driver's memory: all three off until a run says.
+    #[test]
+    fn the_driver_memory_rows() {
+        for (strategy, switch) in [
+            (Strategy::HostListCap, "VEXPORT_HOST_LIST_CAP"),
+            (Strategy::PipelinesAheadCap, "VEXPORT_PIPELINES_AHEAD_CAP"),
+            (Strategy::PipelinesAheadLetGo, "VEXPORT_PIPELINES_AHEAD_LET_GO"),
+        ] {
+            let row = &TABLE[strategy as usize];
+            assert_eq!((row.switch, row.on_by_default, row.class, row.job), (switch, false, None, super::Job::Placement));
+            assert!(row.measured.starts_with("not measured yet"), "{switch}");
         }
     }
 

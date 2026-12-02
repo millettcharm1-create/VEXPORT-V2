@@ -113,6 +113,15 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// For the memory line: pipelines made ahead (`ahead::counts`): handed to the workers, given to the title, not
+/// matching the book, left out past `VEXPORT_PIPELINES_AHEAD_CAP`, let go by `VEXPORT_PIPELINES_AHEAD_LET_GO`, and
+/// waiting for the title now.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn ahead_counts() -> [u64; 6] {
+    ahead::counts()
+}
+
 /// Leonida: the program's own name in its container (`CS_WaterClip...`,
 /// `PS_...`), for logs: a refused or skipped hash says nothing by itself.
 pub(crate) fn program_name(container: &[u8]) -> Option<String> {
