@@ -47,7 +47,9 @@
 //! one layer, more than one level, of [`floor`] bytes or more, whose memory
 //! is not all its own when the host copy is made (`resource.rs` `hosted`);
 //! every other texture is made as before. Off unless
-//! `VEXPORT_LEVELS_ON_DEMAND=1`.
+//! `VEXPORT_LEVELS_ON_DEMAND=1`, or `VEXPORT_TEXTURE_LOADED_LEVELS`
+//! ([`loaded_only`]), which also takes textures whose memory is all their
+//! own and leaves the held levels whose bytes are all zero without tiles.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -68,17 +70,21 @@ const HEAP_TILES: u32 = 1024;
 /// the pool's heaps; such textures made in all; levels given; calls of
 /// `UpdateTileMappings`; their microseconds; heaps given back to the card;
 /// uploads that left a held level without tiles (the card had no room, or
-/// no heap could be had); uploads recorded again for such a level.
-pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// no heap could be had); uploads recorded again for such a level; now:
+/// the bytes of the tiles that held levels found all zero at their last
+/// upload go without ([`loaded_only`]).
+pub(crate) static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// Whether textures are made this way: the switch
-/// (`VEXPORT_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
-/// zeros from, and drops writes to, levels without memory (tiled resources
-/// tier 2).
+/// (`VEXPORT_LEVELS_ON_DEMAND=1`, or `VEXPORT_TEXTURE_LOADED_LEVELS` on at
+/// some time of the run: [`loaded_only`]; off by default), and a card that
+/// reads zeros from, and drops writes to, levels without memory (tiled
+/// resources tier 2).
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VEXPORT_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
+        let loaded = crate::policy::ever_on(crate::policy::Strategy::TextureLoadedLevels);
+        if !loaded && !std::env::var_os("VEXPORT_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
             return false;
         }
         let Some(host) = host() else {
@@ -99,10 +105,36 @@ pub(crate) fn wanted() -> bool {
             tier,
             on,
             floor_kb = floor() >> 10,
-            "host copies of title textures take the card's memory level by level (VEXPORT_LEVELS_ON_DEMAND=1)"
+            loaded,
+            "host copies of title textures take the card's memory level by level (VEXPORT_LEVELS_ON_DEMAND=1, \
+             or VEXPORT_TEXTURE_LOADED_LEVELS: only the levels the title has filled)"
         );
         on
     })
+}
+
+/// Loaded levels (`VEXPORT_TEXTURE_LOADED_LEVELS`, policy.rs
+/// `TextureLoadedLevels`, off by default): a level the title holds whose
+/// bytes are all zero gets no tiles, and every texture of the shape levels
+/// on demand takes is made so, not only those that do not hold all their
+/// levels when the host copy is made.
+///
+/// Why no tiles changes nothing the card reads: on tier 2 a read of a
+/// tile with no memory returns zeros ("reading from NULL-mapped tiles
+/// treat that sampled value as zero", the tiled resources tier 2 page), and
+/// zeros is what the level holds; the upload's copy into it is a copy into
+/// no memory. The level is still one a view may show (the view is not moved
+/// up for it), as the title's view of an unloaded level shows its zeros on
+/// the console. Not measured yet: whether the title's unloaded levels are
+/// zeros (the detiling's debug line says a sampled texture's memory is all
+/// zero, "not streamed yet") or old bytes, which this cannot tell from
+/// loaded ones and backs as before.
+/// Not exactly zeros where the format decodes a block of zero bytes to
+/// something else: BC1 decodes it opaque black (alpha 1), a tile with no
+/// memory reads alpha 0. Not measured yet whether the title samples such a
+/// level.
+pub(crate) fn loaded_only() -> bool {
+    wanted() && crate::policy::on(crate::policy::Strategy::TextureLoadedLevels)
 }
 
 fn parse_floor(value: Option<&str>) -> u64 {
@@ -273,6 +305,13 @@ pub(crate) struct Tiled {
     /// The levels a recorded list of the card's own writes has already
     /// written with zeros first ([`Tiled::claim`]).
     claimed: AtomicU32,
+    /// Loaded levels ([`loaded_only`]): the levels the title held at the
+    /// last upload whose bytes were all zero, given no tiles for it. A view
+    /// may show them (they read zeros, which they hold).
+    empty: AtomicU32,
+    /// The bytes of the tiles those of them that have none would take
+    /// (counted in `STATS[11]` while the texture lives).
+    empty_bytes: AtomicU64,
 }
 
 impl Tiled {
@@ -339,6 +378,8 @@ impl Tiled {
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),
+            empty: AtomicU32::new(0),
+            empty_bytes: AtomicU64::new(0),
         })
     }
 
@@ -357,9 +398,12 @@ impl Tiled {
     /// whether a level named is still without tiles (no room, or no heap
     /// could be had): the caller has the upload recorded again later, or
     /// the level would stay empty until the title writes the texture.
-    pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, room: bool) -> (bool, bool) {
+    /// `empty`: loaded levels ([`loaded_only`]), the title's levels left out
+    /// of `held` because their bytes are all zero: no tiles for them, but a
+    /// view may show them (0 without the switch).
+    pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, empty: u32, room: bool) -> (bool, bool) {
         match host() {
-            Some(host) => self.uploaded_on(host.queue(), &host.device, texture, held, room),
+            Some(host) => self.uploaded_on(host.queue(), &host.device, texture, held, empty, room),
             None => (false, false),
         }
     }
@@ -371,18 +415,43 @@ impl Tiled {
         device: &ID3D12Device,
         texture: &ID3D12Resource,
         held: u32,
+        empty: u32,
         room: bool,
     ) -> (bool, bool) {
         let held = held & self.every_level();
+        let empty = empty & self.every_level() & !held;
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         self.held.store(held, Ordering::Relaxed);
+        self.empty.store(empty, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
         let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
         let missing = self.without_locked(&given, named) != 0;
+        // What loaded levels spares now: the tiles the empty levels that
+        // have none would take.
+        let spared = self.tile_bytes(self.without_locked(&given, empty));
+        let before = self.empty_bytes.swap(spared, Ordering::Relaxed);
+        STATS[11].fetch_add(spared, Ordering::Relaxed);
+        STATS[11].fetch_sub(before, Ordering::Relaxed);
         (changed, missing)
+    }
+
+    /// The bytes of the tiles of `levels` (a bit a level; the levels the
+    /// card packs together once, if any of them is named).
+    fn tile_bytes(&self, levels: u32) -> u64 {
+        let first_packed = self.standard.len() as u32;
+        let mut tiles = 0u64;
+        for (level, &n) in self.standard.iter().enumerate() {
+            if levels & (1 << level) != 0 {
+                tiles += u64::from(n);
+            }
+        }
+        if (first_packed..self.levels.min(32)).any(|level| levels & (1 << level) != 0) {
+            tiles += u64::from(self.packed);
+        }
+        tiles * TILE
     }
 
     /// At the submission of a list in which the card itself writes the
@@ -588,7 +657,11 @@ impl Tiled {
                 given.packed
             }
         };
-        let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
+        // Loaded levels: a level of the title's left without tiles as all
+        // zero may be shown too; it reads the zeros it holds.
+        let empty = self.empty.load(Ordering::Relaxed);
+        let readable = |level: u32| (has(level) && with_tiles(level)) || (level < 32 && empty & (1 << level) != 0);
+        let shown = (0..self.levels).find(|&level| readable(level)).unwrap_or(u32::MAX);
         self.shown.swap(shown, Ordering::Relaxed) != shown
     }
 
@@ -644,6 +717,7 @@ impl Drop for Tiled {
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(self.full, Ordering::Relaxed);
         STATS[2].fetch_sub(bytes, Ordering::Relaxed);
+        STATS[11].fetch_sub(*self.empty_bytes.get_mut(), Ordering::Relaxed);
     }
 }
 
@@ -724,7 +798,8 @@ pub(crate) fn status() {
          {} MB of the card not allocated for levels the title does not hold ({} MB if every level had memory); \
          the pool's heaps {} MB ({} given back to the card so far); since the line before: {} calls of \
          UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; {} uploads left a held \
-         level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
+         level without memory (no room on the card, or no heap), {} uploads were recorded again for one; \
+         {} MB of held levels all zero at their last upload left without memory (VEXPORT_TEXTURE_LOADED_LEVELS)",
         s[0],
         s[4],
         s[2] >> 20,
@@ -739,6 +814,7 @@ pub(crate) fn status() {
         s[7],
         s[9],
         s[10],
+        s[11] >> 20,
     );
 }
 
@@ -1407,14 +1483,14 @@ void look() {
         };
         // No room: nothing is given, the held levels are said to wait,
         // nothing is shown, every level reads zeros.
-        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), false);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), 0, false);
         rig.check("an upload without room");
         assert!(!changed && waiting, "without room: changed {changed}, waiting {waiting}");
         assert_eq!(tiled.given_bytes(), 0, "without room no tile is given");
         assert_eq!(tiled.first_shown(), None);
         read_as_given(rig, "without room");
         // Asked again with room: the same levels get theirs.
-        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), true);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), 0, true);
         rig.check("the upload again, with room");
         assert!(changed && !waiting, "with room: changed {changed}, waiting {waiting}");
         assert!(tiled.has_tiles(3) && !tiled.has_tiles(2));
@@ -1423,7 +1499,7 @@ void look() {
         // More levels held and no room again: the ones that have tiles
         // are brought up to date, the new ones wait, the view stays.
         let before = tiled.given_bytes();
-        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(1), false);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(1), 0, false);
         rig.check("more levels held, without room");
         assert!(!changed && waiting, "more levels without room: changed {changed}, waiting {waiting}");
         assert_eq!(tiled.given_bytes(), before);
@@ -1438,7 +1514,7 @@ void look() {
         assert_eq!(tiled.first_shown(), Some(0));
         assert_eq!(tiled.claim(1 << 0), 0, "a level with tiles is not claimed again");
         // With room everything held gets its tiles.
-        let (_, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(1), true);
+        let (_, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(1), 0, true);
         rig.check("the last upload, with room");
         assert!(!waiting && tiled.whole());
         read_as_given(rig, "everything given");
@@ -1462,6 +1538,36 @@ void look() {
         assert_eq!(tiled.claim(small), small);
     }
 
+    /// Loaded levels (`VEXPORT_TEXTURE_LOADED_LEVELS`): a held level of
+    /// zeros gets no tiles, reads the zeros it holds, and stays one a view
+    /// may show; it gets its tiles at the upload after the title fills it.
+    fn an_empty_level_reads_zeros_without_tiles(rig: &mut Rig) {
+        rig.step = "step 8, loaded levels: a held level of zeros has no tiles and reads zeros";
+        let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
+        let (texture, tiled) = rig.reserved(&desc);
+        let layout = rig.footprints(&desc);
+        // Level 2 is the title's but not loaded: zeros in the staging buffer.
+        let upload = rig.filled(&layout, |level| if level == 2 { 0 } else { level as u8 + 1 });
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), 1 << 2, true);
+        rig.check("an upload with an empty level");
+        assert!(changed && !waiting, "changed {changed}, waiting {waiting}");
+        assert!(!tiled.has_tiles(2) && tiled.has_tiles(3));
+        assert_eq!(tiled.first_shown(), Some(2), "the empty level may be shown: it reads its zeros");
+        assert_eq!(tiled.empty_bytes.load(Ordering::Relaxed), u64::from(tiled.standard[2]) * TILE);
+        let read = rig.round_trip(&texture, &layout, Some(&upload));
+        assert!(all(&read[2], 0), "the empty level reads zeros: {:?}", read[2]);
+        assert!(all(&read[3], 4), "level 3 reads as written: {:?}", read[3]);
+        // The title fills level 2: it gets its tiles; the view stays.
+        let upload = rig.filled(&layout, |level| level as u8 + 1);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(2), 0, true);
+        rig.check("the upload after the title filled it");
+        assert!(!changed && !waiting, "changed {changed}, waiting {waiting}");
+        assert!(tiled.has_tiles(2));
+        assert_eq!(tiled.empty_bytes.load(Ordering::Relaxed), 0);
+        let read = rig.round_trip(&texture, &layout, Some(&upload));
+        assert!(all(&read[2], 3), "level 2 reads as filled: {:?}", read[2]);
+    }
+
     /// On the software adapter unless `VEXPORT_TILES_TEST_CARD=1`.
     #[test]
     #[ignore = "on the card: run it by name with --ignored --nocapture"]
@@ -1478,6 +1584,7 @@ void look() {
         a_level_on_several_ranges(&mut rig);
         a_full_card_keeps_new_levels_waiting(&mut rig);
         a_claim_given_up_is_made_again(&mut rig);
+        an_empty_level_reads_zeros_without_tiles(&mut rig);
         if the_view_starts_at_the_first_level_with_tiles(&mut rig).is_none() {
             eprintln!("the view test's shader or objects could not be made; that part was skipped");
         }
@@ -1603,6 +1710,8 @@ void look() {
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),
+            empty: AtomicU32::new(0),
+            empty_bytes: AtomicU64::new(0),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
         let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0);
@@ -1613,7 +1722,7 @@ void look() {
         // Even if level 0 later becomes allocatable, an upload with `room == false`
         // that does not hold level 0 must not treat level 0 as card-owned.
         tiled.standard[0] = 1;
-        let (changed, waiting) = tiled.uploaded_on(host.queue(), &host.device, &tex, 1 << 1, false);
+        let (changed, waiting) = tiled.uploaded_on(host.queue(), &host.device, &tex, 1 << 1, 0, false);
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);

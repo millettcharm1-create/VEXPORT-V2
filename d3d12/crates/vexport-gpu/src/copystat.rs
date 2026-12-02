@@ -847,6 +847,17 @@ fn log_memory() {
             crate::resource::MADE_AFTER_NO_ROOM.load(Relaxed),
         );
     }
+    // Host texture memory that stands for levels the title has not loaded
+    // (all zero at their last upload); with VEXPORT_TEXTURE_LOADED_LEVELS
+    // the textures it takes have none for them, counted on the tiles line.
+    tracing::info!(
+        "memory, host textures for levels not loaded: {:.0} MB of {} host copies are levels whose title bytes \
+         were all zero at their last upload (VEXPORT_TEXTURE_LOADED_LEVELS leaves such levels without memory: \
+         {:.0} MB now)",
+        mb(crate::resource::UNLOADED[0].load(Relaxed)),
+        crate::resource::UNLOADED[1].load(Relaxed),
+        mb(crate::tiles::STATS[11].load(Relaxed)),
+    );
     let targets = crate::resource::targets_census();
     tracing::info!(
         "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",

@@ -92,6 +92,14 @@ pub(crate) struct Staging {
     /// detiling (a bit a level; the staging buffer holds zeros for the
     /// others), and what that was judged by ([`Staging::judgement`]).
     detiled: std::sync::atomic::AtomicU32,
+    /// For such a texture with loaded levels (`crate::tiles::loaded_only`):
+    /// the levels left out of `detiled` at the last detiling because their
+    /// bytes were all zero (no tiles for them; a view may show them).
+    empty: std::sync::atomic::AtomicU32,
+    /// Bytes of the staging buffer's subresources whose title level was all
+    /// zero at the last detiling: for the memory line
+    /// (`crate::resource::UNLOADED`), with or without the switch.
+    unloaded: std::sync::atomic::AtomicU64,
     judged: [std::sync::atomic::AtomicU64; 2],
     /// For such a texture: when an upload last left a held level without
     /// tiles (`crate::host::moment`, never 0; 0: none did). The upload is
@@ -1546,12 +1554,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         // Once per submission however many of its lists sample the texture.
         list.defer_texture(staging);
         // Then what the list's copy puts in the host copy is known.
-        list.defer_host(move || noted.note_held());
+        let held_by = copy.clone();
+        list.defer_host(move || {
+            noted.note_held();
+            held_by.note_unloaded(noted.unloaded.load(Relaxed));
+        });
         return;
     };
     list.defer_texture(staging.clone());
     list.defer_host(move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.empty.load(Relaxed), staging.memory as u64);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
         // upload: its slots are made due again by the texture pass.
@@ -1731,7 +1743,7 @@ impl PreludeUpload {
             // they have none, before the prelude goes to the card. It copies
             // every level, so each one given here is written whole by it.
             Some(on_demand) => {
-                let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+                let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.empty.load(Relaxed), staging.memory as u64);
                 staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
                 // A texture picked by index has no staging buffer after this
                 // upload: its slots are made due again by the texture pass.
@@ -1740,7 +1752,10 @@ impl PreludeUpload {
                 }
             }
             // What the copy puts in the host copy is known.
-            None => staging.note_held(),
+            None => {
+                staging.note_held();
+                self.copy.note_unloaded(staging.unloaded.load(Relaxed));
+            }
         }
         Some(Upload { staging: staging.clone(), copy: self.copy.clone(), first })
     }
@@ -2469,17 +2484,28 @@ impl Staging {
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
+        // Levels whose title bytes are all zero (mapped, not loaded yet):
+        // counted for the memory line with or without loaded levels, and
+        // with it left without tiles.
+        let zeros = self.zero_levels(tiled);
         let held = if self.on_demand {
             use std::sync::atomic::Ordering::Relaxed;
             let judged = self.judgement();
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
             let held = self.held_levels(judged);
-            self.detiled.store(held, Relaxed);
+            // Loaded levels (`crate::tiles::loaded_only`): a held level of
+            // zeros gets no tiles. The staging buffer holds its zeros all
+            // the same (detiled below), so the copy into it is a copy of
+            // zeros into no memory, and a tile with no memory reads zeros.
+            let empty = if crate::tiles::loaded_only() { held & zeros } else { 0 };
+            self.detiled.store(held & !empty, Relaxed);
+            self.empty.store(empty, Relaxed);
             held
         } else {
             u32::MAX
         };
+        let mut unloaded = 0u64;
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -2501,6 +2527,9 @@ impl Staging {
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
+            if mip < 32 && zeros & (1 << mip) != 0 {
+                unloaded += len as u64;
+            }
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
                 linear.fill(0);
@@ -2514,7 +2543,55 @@ impl Staging {
                 return;
             }
         }
+        self.unloaded.store(unloaded, std::sync::atomic::Ordering::Relaxed);
     }
+
+    /// The levels whose bytes in `tiled` (the texture's memory as read,
+    /// from its start) are all zero, a bit a level: mapped but not loaded
+    /// yet, as far as bytes tell. The smallest levels, which share the
+    /// texture's first block, count as one. A level not all of which was
+    /// read is not counted; nor are the levels of a texture whose levels
+    /// this cannot tell apart ([`Staging::held_levels`]'s layout rules).
+    fn zero_levels(&self, tiled: &[u8]) -> u32 {
+        let mips = &self.layout.mips;
+        if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
+            return 0;
+        }
+        let zero = |from: u64, to: u64| {
+            to > from && tiled.get(from as usize..to as usize).is_some_and(all_zero)
+        };
+        let tail = (self.layout.first_tail_mip as usize).min(mips.len());
+        let mut zeros = 0u32;
+        for (level, m) in mips.iter().enumerate().take(tail) {
+            let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
+            if zero(m.offset, end) {
+                zeros |= 1 << level;
+            }
+        }
+        if tail < mips.len() && zero(0, self.layout.alignment.min(self.layout.slice_size)) {
+            for level in tail..mips.len() {
+                zeros |= 1 << level;
+            }
+        }
+        zeros
+    }
+}
+
+/// Whether every byte of `bytes` is zero: 64 bytes at a time, ORed, so the
+/// loop has no branch per byte (a loaded level stops at its first block
+/// of 64 bytes that has one set).
+fn all_zero(bytes: &[u8]) -> bool {
+    let mut blocks = bytes.chunks_exact(64);
+    for block in &mut blocks {
+        let mut any = 0u64;
+        for word in block.chunks_exact(8) {
+            any |= u64::from_ne_bytes(word.try_into().unwrap_or_default());
+        }
+        if any != 0 {
+            return false;
+        }
+    }
+    blocks.remainder().iter().all(|&b| b == 0)
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -3049,6 +3126,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
         detiled: std::sync::atomic::AtomicU32::new(0),
+        empty: std::sync::atomic::AtomicU32::new(0),
+        unloaded: std::sync::atomic::AtomicU64::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
@@ -3073,6 +3152,19 @@ mod prelude_upload_tests {
         assert!(!direct_pair(42, 42));
         assert!(!direct_pair(41, 67));
         assert!(!direct_pair(42, 28));
+    }
+
+    /// Loaded levels: a level is unloaded only if every byte is zero, in its
+    /// blocks of 64 and in the bytes past the last whole block.
+    #[test]
+    fn a_level_is_all_zero_only_if_every_byte_is() {
+        assert!(all_zero(&[]));
+        assert!(all_zero(&[0; 64 * 3 + 5]));
+        for at in [0, 63, 64, 130, 64 * 3, 64 * 3 + 4] {
+            let mut bytes = vec![0u8; 64 * 3 + 5];
+            bytes[at] = 1;
+            assert!(!all_zero(&bytes), "a byte set at {at}");
+        }
     }
 
     /// (After the tests of Belobug/VIctory-Belobug-AMD 5d6bd84.)

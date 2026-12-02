@@ -141,6 +141,9 @@ pub(crate) enum Strategy {
     GuardAliasRuns,
     /// An asking that guards view memory holds the guards' lock once, from its look at the range to its changes.
     GuardOneHold,
+    /// Host copies of mipped title textures take the card's memory only for the levels the title has filled (not
+    /// all zero); the others stay without memory and read zeros, as they hold, until the title fills them.
+    TextureLoadedLevels,
 }
 
 /// One row of [`TABLE`].
@@ -159,7 +162,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 35] = [
+pub(crate) static TABLE: [Row; 36] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -475,6 +478,15 @@ pub(crate) static TABLE: [Row; 35] = [
         what: "with renderer port #6, an asking of view memory that finds blocks written and no hole to look at keeps the guards' lock (shared) from its look at the range to the end of its changes of protection, instead of letting it go and taking it again: one wait behind a thread that holds or waits to hold the lock alone where there were two; what it looked at cannot change between (watch.rs guard, guard_shared; asked at each asking, so VEXPORT_AB switches it by turns)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::TextureLoadedLevels,
+        switch: "VEXPORT_TEXTURE_LOADED_LEVELS",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "a title texture the title places in memory and fills (2D, one layer, more than one level, VEXPORT_LEVELS_MIN_KB or more, on a card of tiled resources tier 2) is a reserved texture given the card's memory level by level (tiles.rs, as with VEXPORT_LEVELS_ON_DEMAND=1, which this turns on for the run), also when all its memory is mapped and its own; and a level the title holds whose bytes are all zero at the detiling (mapped, not loaded yet) gets no tiles: unbacked it reads zeros, the bytes it holds, so no view is moved for it (tiles.rs Tiled::uploaded_on, empty). Its tiles come at the first upload after the title fills it, in the submission-time step ahead of the copy, as for any level on demand; tiles are not taken back while the host copy lives (texture.rs Staging::zero_levels, detile; resource.rs hosted). The reserved kind is decided when a host copy is made, the empty levels at each detiling, so VEXPORT_AB switches the second by turns and the first only for copies made after. With or without it the memory lines count the host texture bytes of levels found all zero at their last upload (resource.rs UNLOADED), and the tiles line the bytes left without tiles for it",
+        measured: "not measured yet. Reported by another port of the same title (victory-fork): more than half its texture memory was for levels the game had not loaded yet; whether such levels are zeros or old bytes in this title is not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -686,6 +698,17 @@ mod tests {
                 (switch, on, None, super::Job::Track, "not measured yet")
             );
         }
+    }
+
+    /// Loaded levels changes where host textures live: off until a run shows it pays.
+    #[test]
+    fn the_loaded_levels_row() {
+        let row = &TABLE[Strategy::TextureLoadedLevels as usize];
+        assert_eq!(
+            (row.switch, row.on_by_default, row.class, row.job),
+            ("VEXPORT_TEXTURE_LOADED_LEVELS", false, None, super::Job::Placement)
+        );
+        assert!(row.measured.starts_with("not measured yet"));
     }
 
     /// Unset is the default; `0` is off; anything else is on.

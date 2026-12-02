@@ -1279,6 +1279,43 @@ pub(crate) struct HostTexture {
     /// `crate::inplace::texture_for`): the heap opened on it and its bytes.
     /// No staging buffer, no upload: the card reads the title's bytes.
     in_place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// The bytes of its levels whose title bytes were all zero at the last
+    /// upload into it ([`HostTexture::note_unloaded`]; counted in
+    /// [`UNLOADED`] while it lives).
+    unloaded: std::sync::atomic::AtomicU64,
+}
+
+/// For the memory line, with or without `VEXPORT_TEXTURE_LOADED_LEVELS`:
+/// the bytes of host copies (with memory of their own) that stand for
+/// levels whose title bytes were all zero at their last upload (mapped, not
+/// loaded yet), and how many host copies have such a level. Another port
+/// of the title (victory-fork) found more than half its texture memory held
+/// for levels the game had not loaded; here not measured yet. The bytes are
+/// those of the staging buffer's subresources, which lay the levels out as
+/// the host copy does (`GetCopyableFootprints`), not the card's own size.
+#[cfg(windows)]
+pub(crate) static UNLOADED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+impl HostTexture {
+    /// The last upload into it put `bytes` of levels whose title bytes were
+    /// all zero ([`UNLOADED`]). Not for copies without memory of their own
+    /// (levels on demand count theirs on the tiles line; in place, none).
+    pub(crate) fn note_unloaded(&self, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bytes = if self.bytes == 0 { 0 } else { bytes.min(self.bytes) };
+        let before = self.unloaded.swap(bytes, Relaxed);
+        if before == bytes {
+            return;
+        }
+        UNLOADED[0].fetch_add(bytes, Relaxed);
+        UNLOADED[0].fetch_sub(before, Relaxed);
+        match (before, bytes) {
+            (0, _) => UNLOADED[1].fetch_add(1, Relaxed),
+            (_, 0) => UNLOADED[1].fetch_sub(1, Relaxed),
+            _ => 0,
+        };
+    }
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1878,9 +1915,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // What the upload can read: a console layout, no XOR mode
             // (`crate::texture` `staging`).
             let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+            // Loaded levels (`VEXPORT_TEXTURE_LOADED_LEVELS`): whether a
+            // level is loaded is known only when it is read, so a texture
+            // that holds all its levels now is made so too.
             let partly = readable
                 && bytes >= crate::tiles::floor()
-                && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
+                && (crate::tiles::loaded_only()
+                    || !crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
             let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).ok() } else { None };
@@ -2895,6 +2936,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             in_place: None,
+            unloaded: Default::default(),
         }
     }
 
@@ -2944,6 +2986,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             in_place: None,
+            unloaded: Default::default(),
         }
     }
 }
@@ -2960,6 +3003,11 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        let unloaded = *self.unloaded.get_mut();
+        if unloaded != 0 {
+            UNLOADED[0].fetch_sub(unloaded, Relaxed);
+            UNLOADED[1].fetch_sub(1, Relaxed);
         }
     }
 }
@@ -3272,11 +3320,14 @@ impl OnDemand {
     /// Held levels get tiles only while the card has room ([`room`]).
     /// Returns whether a level is still without its tiles: the caller
     /// records the upload again later.
-    pub(crate) fn uploaded(&self, held: u32, memory: u64) -> bool {
+    /// `empty`: the title's levels left out of `held` as all zero
+    /// ([`crate::tiles::loaded_only`]).
+    pub(crate) fn uploaded(&self, held: u32, empty: u32, memory: u64) -> bool {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
+        let room = room(crate::host::host().and_then(|h| h.video_memory()));
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, empty, room);
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }

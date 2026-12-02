@@ -289,6 +289,32 @@ Ideas not built yet, from the measurements and the sources above:
   - `VEXPORT_TEXTURE_QUIET_RESTART` (policy.rs `TextureQuietRestart`): a staging buffer let go idle and made again
     for a texture whose last one was checked past its hot frames and never caught changing unseen starts past them,
     as if it had never been let go (`QUIET` in texture.rs). Its first refresh still reads, hashes and detiles it.
+- Host texture memory for levels the title has not loaded. On the console a texture's levels are the title's memory
+  and nothing more; the title streams the detailed levels in when it wants them. On the PC every host copy takes
+  the card's memory for every level it has from the first upload, loaded or not (the memory lines: blocks of
+  textures 2,880 MB in 45, textures in blocks ~2.1-2.2 GB in ~32-37k; driving fast, ~850 texture pages a frame and
+  5-7 fps while the PC's memory ran out). Another port of the title (victory-fork) found more than half its texture
+  memory held for levels the game had not loaded yet; here not measured yet. The memory lines now say, with or
+  without the switch below, how many MB of host copies stand for levels whose title bytes were all zero at their
+  last upload (`memory, host textures for levels not loaded`, resource.rs `UNLOADED`, texture.rs
+  `Staging::zero_levels`). Built, off by default, not measured yet: `VEXPORT_TEXTURE_LOADED_LEVELS` (policy.rs
+  `TextureLoadedLevels`, placement). It builds on levels on demand (tiles.rs, `VEXPORT_LEVELS_ON_DEMAND=1`, which it
+  turns on for the run): a texture the title places and fills, 2D, one layer, more than one level, of
+  `VEXPORT_LEVELS_MIN_KB` (1 MB) or more, is a reserved texture also when all its memory is mapped and its own, and
+  a level the title holds whose bytes are all zero at the detiling gets no tiles. Its tiles come at the first upload
+  after the title fills it, in the submission-time step ahead of the copy (`UpdateTileMappings` into heaps of ours,
+  never into heaps opened on title memory). The views are not moved for such a level: on tiled resources tier 2 a
+  tile with no memory reads zeros, which is what the level holds, as the console's view of an unloaded level reads
+  its zeros. The tiles line counts the MB left without tiles so. What it gives up or does not know yet: levels
+  of old bytes rather than zeros are backed as before; host copies made with all levels mapped lose the
+  held-levels copies (`VEXPORT_HELD_LEVELS`, off while levels on demand is on) and pay a mapping call per level
+  given (13 us a call on the software adapter, card not measured yet); a block of zero bytes is not what a tile
+  without memory reads in every format (BC1 decodes it opaque black, the tile reads alpha 0); the tier 2 page says
+  some first tier 2 cards return zero for the whole filter when a weighted texel lies in such a tile (a trilinear
+  blend at that level's edge); a tier 2 write into a tile with no memory may land in a cache a later read sees
+  (zeros here, so the same bytes). Tested on the software adapter (tiles.rs
+  `an_empty_level_reads_zeros_without_tiles`); not run in the game yet. A play test should compare the two memory
+  lines and the frame with it on and off driving fast, and look for textures black or blurred that are not so off.
 - Asking the kernel's write watch is 3.6-3.8 ms a frame of the submitting thread in gameplay (~270-330 kernel
   askings over 1.0-1.9 GB, most of it write-combined memory; fitted at ~1.9 us an asking, ~0.94 us a MB asked and
   ~0.24 us a 4 KiB page found written). Of it ~0.7 ms is finding what to ask (the spans of the copies a submission's
