@@ -351,6 +351,23 @@ Ideas not built yet, from the measurements and the sources above:
   (the reason the guards exist). A line of the frame lines, beside renderer port 6's (every build), says: stays begun, askings that left a
   block open (a change of protection and a fault each, left out), probes, records ended. To measure:
   `VEXPORT_AB=10,VEXPORT_GUARD_STAY_OPEN` and the class cost line's faults and MB made read-only per phase.
+- Take refreshes off the submitting thread's path (gameplay 2026-12-01: 9.8 ms a frame of refreshes in 31 flushes,
+  7.6 ms of it from waking the helpers to their join, 2.1 ms one at a time before shader writes). Built since, all off
+  by default and not measured in the game yet (policy.rs; host.rs `Batch`):
+  - `VEXPORT_FLUSH_PUT_OFF` (`FlushPutOff`, with `VEXPORT_ASK_ONCE`): a title buffer copy or a copy at its place
+    flushes the pending refreshes only if one reads what it may write; else they go with the next flush. A pending
+    refresh made before such a write is never widened over any place a write of the submission changed (then all is
+    flushed first), so every refreshed range ends with the same bytes as with a flush at every write (test
+    `refreshes_put_off_past_title_writes_hold_what_flushing_holds`, which runs both ways side by side).
+  - `VEXPORT_SHADER_WRITES_TOGETHER` (`ShaderWritesTogether`): at a shader write, the pending refreshes of the copies
+    the run of shader writes from there gives to shaders (up to a step that may write title memory or runs code) are
+    done together on the helpers, not one at a time.
+  - `VEXPORT_FRONT_BESIDE` (`FrontBeside`): the refreshes in front of a submission's steps run on the helpers while
+    the submitting thread gathers the steps' refreshes and textures; the first step that does work, and every other
+    `Batch` method, joins them first (`shadow.rs` `wide_each_begin`).
+  - A line of the frame lines (diagnostics) counts each: writes that put a flush off and refreshes carried, runs
+    refreshed together, and the submitting thread's other work and wait at the join. To measure:
+    `VEXPORT_AB=10,VEXPORT_FLUSH_PUT_OFF,VEXPORT_SHADER_WRITES_TOGETHER,VEXPORT_FRONT_BESIDE` (or one at a time).
 
 ## The audit of 2026-12-01 (issue #1 of this repository)
 

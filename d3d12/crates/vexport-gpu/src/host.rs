@@ -10295,9 +10295,21 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        let deferred = self.deferred();
+        let steps = &deferred.copies;
+        // (`shader_writes_together`: the run of shader writes whose refreshes
+        // were done together ends here, and the copies it gives to shaders.)
+        let (mut together_until, mut together) = (0, Vec::new());
+        for (i, step) in steps.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
+            }
+            // (`front_beside`: beside the helpers' refreshes in front, only
+            // what gathers; the rest joins them first.)
+            match step {
+                Step::Refresh(..) | Step::Texture(_) => {}
+                Step::Fill(..) if wide_fills() => {}
+                _ => batch.settle_beside(),
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
@@ -10416,6 +10428,12 @@ impl HostList {
                     // the next flush of all (flushing all of them at every
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
+                    // (`shader_writes_together`: those of the run of shader
+                    // writes from here, together, at its first.)
+                    if i >= together_until && shader_writes_together() {
+                        together_until = shader_write_run(steps, i, &mut together);
+                        batch.flush_together(&together);
+                    }
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
@@ -11174,6 +11192,7 @@ fn split_line(frames: f64) {
             scoped[2],
         );
     }
+    scheduling_line(frames);
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
@@ -11555,6 +11574,114 @@ struct Batch {
     /// submission's asking took in pieces, and the pieces; their refreshes are
     /// cut to them ([`Batch::update_cut`]).
     wc: Option<std::sync::Arc<WcPieces>>,
+    /// With [`flush_put_off`]: the writes of title memory that put a flush
+    /// off since the last flush of everything ([`PutOff`]).
+    put_off: PutOff,
+    /// With [`front_beside`]: the refreshes in front running on the helper
+    /// threads, joined before the batch does anything else
+    /// ([`Batch::settle_beside`]; dropping it joins them too).
+    beside: Option<Beside>,
+}
+
+/// What [`flush_put_off`] keeps in a [`Batch`]: how many writes of title
+/// memory put a flush off since the last flush of everything, and per pending
+/// refresh made after one of them (by its copy's address) how many there were
+/// when it was made; and the places of every write of title memory of the
+/// submission so far (or that one wrote where is not known). A refresh is of
+/// the title's bytes when its range is gathered; one gathered before a write
+/// that put a flush off and widened after it must not take in bytes a write
+/// of the submission changed: flushed at every write, it and the refresh
+/// widening it would be two, and what lies between them not copied.
+#[derive(Default)]
+struct PutOff {
+    writes: u32,
+    born: ByCopy<u32>,
+    places: Vec<(usize, usize)>,
+    anywhere: bool,
+}
+
+/// [`PutOff::places`] at most: beyond, a write is taken as written anywhere.
+const PUT_OFF_PLACES: usize = 4096;
+
+impl PutOff {
+    /// Everything pending was flushed: no write stands behind any refresh.
+    fn clear(&mut self) {
+        self.writes = 0;
+        self.born.clear();
+    }
+
+    /// For the next submission: nothing written either.
+    fn reset(&mut self) {
+        self.clear();
+        self.places.clear();
+        self.anywhere = false;
+    }
+
+    /// A new pending refresh of `key`: made after the writes so far.
+    fn made(&mut self, key: usize) {
+        if self.writes > 0 {
+            self.born.insert(key, self.writes);
+        }
+    }
+
+    /// Whether widening `key`'s pending refresh `old` to `new` takes in a
+    /// place a write of the submission changed, when a write that put a flush
+    /// off came after the refresh was made.
+    fn widens_over(&self, key: usize, old: (usize, usize), new: (usize, usize)) -> bool {
+        if self.writes == 0 || new == old || self.born.get(&key).copied().unwrap_or(0) >= self.writes {
+            return false;
+        }
+        self.anywhere
+            || self
+                .places
+                .iter()
+                .any(|&(from, to)| (new.0 < old.0 && from < old.0 && to > new.0) || (new.1 > old.1 && from < new.1 && to > old.1))
+    }
+
+    /// The submission wrote title memory at `places` (in order, joined;
+    /// `None`: where is not known).
+    fn written(&mut self, places: Option<&[(usize, usize)]>) {
+        match places {
+            Some(places) if !self.anywhere && self.places.len() + places.len() <= PUT_OFF_PLACES => self.places.extend_from_slice(places),
+            _ => {
+                self.anywhere = true;
+                self.places.clear();
+            }
+        }
+    }
+
+    /// A write put a flush off.
+    fn put_off(&mut self) {
+        self.writes += 1;
+    }
+}
+
+/// The refreshes in front handed to the helper threads with
+/// [`front_beside`], not joined yet, and what is done when they are.
+struct Beside {
+    join: crate::shadow::WideJoin,
+    clock: std::sync::Arc<FlushClock>,
+    pieces: usize,
+    /// Whether the flush asked the write watch ahead (its end is at the join).
+    ahead: bool,
+    /// When it was handed over, and the submitting thread's nanoseconds on it
+    /// before that.
+    handed: std::time::Instant,
+    own: u64,
+    /// `PREPARING[0]` and `[2]` when it began: what the helpers add to them is
+    /// taken out at the join, as a flush joined at once does.
+    before: [u64; 2],
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        // (Joined by `settle_beside`; a batch let go without it joins here.)
+        let join = std::mem::replace(&mut self.join, crate::shadow::WideJoin::none());
+        join.join();
+        if self.ahead {
+            crate::watch::ask_ahead_done();
+        }
+    }
 }
 
 /// Whether a submission's [`Batch`] is kept, emptied with its room, for the
@@ -11637,6 +11764,178 @@ thread_local! {
     static REFRESH_EARLY_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`reguard_runs`] for what this thread does (`None`: as set).
     static REGUARD_RUNS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`flush_put_off`], [`shader_writes_together`] and [`front_beside`] for
+    /// what this thread does (`None`: as set).
+    static PUT_OFF_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TOGETHER_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static BESIDE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a step that writes title memory at a known place flushes the
+/// pending refreshes only when one of them reads what it may write
+/// (`crate::policy::Strategy::FlushPutOff`: `VEXPORT_FLUSH_PUT_OFF=1`, off by
+/// default; `VEXPORT_AB` can name it, asked at each write). Only with the
+/// submission's one asking (`crate::watch::once`), as [`copy_scoped`]: what a
+/// refresh made after the write finds is what that asking and the write's own
+/// note (`crate::watch::wrote`) say, page by page and copy by copy.
+///
+/// What it is for (gameplay, 2026-12-01, the preparing line): refreshes were
+/// 9.8 ms a frame of the submitting thread in 31 flushes, 21 of them handed to
+/// the helper threads at 7.6 ms from waking them to the join. Every title
+/// buffer copy and copy at its place flushed everything gathered before it,
+/// whatever it wrote: a fork and join each, and small flushes that leave the
+/// helpers waiting for the slowest. A refresh whose range the write does not
+/// touch copies the same bytes before the write or after it (nothing else in
+/// the preparing writes title memory between: a step of ours flushes all, and
+/// the title's own threads may write at any time either way), so it waits for
+/// the next flush, which does it with the refreshes gathered after the write.
+/// What it must not do is take in, widened by a refresh gathered after the
+/// write, bytes the write changed: then everything pending is flushed first,
+/// as the write would have ([`PutOff::widens_over`], [`Batch::add`]).
+fn flush_put_off() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PUT_OFF_IN_TEST.get() {
+        return on;
+    }
+    crate::policy::on(crate::policy::Strategy::FlushPutOff) && crate::watch::once()
+}
+
+/// Whether, at a step that gives a range of a copy to shaders, the pending
+/// refreshes of the copies that the run of such steps from there gives to
+/// shaders are done together on the helper threads
+/// (`crate::policy::Strategy::ShaderWritesTogether`:
+/// `VEXPORT_SHADER_WRITES_TOGETHER=1`, off by default; `VEXPORT_AB` can name
+/// it, asked at each such step).
+///
+/// What it is for (the same run): 65 refreshes a frame, 2.1 ms, were each done
+/// alone on the submitting thread before the step that gives its copy to
+/// shaders ([`Batch::flush_one`]); a dispatch declares several ranges in a row.
+/// Within such a run ([`shader_write_run`]) no step writes title memory or
+/// runs code, so a copy's refresh copies the same bytes at its own step or at
+/// the run's first, and every copy's refresh still comes before its own
+/// snapshot (`Shadow::writing`): a copy's snapshot reads only that copy.
+fn shader_writes_together() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TOGETHER_IN_TEST.get() {
+        return on;
+    }
+    crate::policy::on(crate::policy::Strategy::ShaderWritesTogether)
+}
+
+/// Whether the refreshes in front of a submission's steps, when handed to the
+/// helper threads, run there while the submitting thread goes on through the
+/// lists' steps up to the first that does work
+/// (`crate::policy::Strategy::FrontBeside`: `VEXPORT_FRONT_BESIDE=1`, off by
+/// default; `VEXPORT_AB` can name it, asked at each submission's front).
+///
+/// What it is for (the same run): of the 7.6 ms a frame from waking the
+/// helpers to their join, the submitting thread did its share of the copying
+/// and then waited for the slowest; meanwhile its next work, going through
+/// thousands of steps that only gather refreshes (most of them already done
+/// in front) and textures, waited. Until a step that does work it reads no
+/// copy and writes no title memory, so the helpers' refreshes cannot see
+/// anything it does; every such step, and every method of [`Batch`] that does
+/// work, joins them first ([`Batch::settle_beside`]), and so does dropping the
+/// batch. The lists go to the card after the last flush, which joins.
+fn front_beside() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BESIDE_IN_TEST.get() {
+        return on;
+    }
+    crate::policy::on(crate::policy::Strategy::FrontBeside)
+}
+
+/// Since the last frame-rate line ([`flush_put_off`], [`shader_writes_together`],
+/// [`front_beside`]): writes that put a flush of pending refreshes off, the
+/// refreshes carried past them, writes that flushed as a pending refresh reads
+/// what they write, flushes made as a refresh carried past a write would be
+/// widened over it; runs of shader writes whose refreshes were done together,
+/// those refreshes, nanoseconds of the submitting thread in them; fronts
+/// handed to the helpers beside, nanoseconds of the submitting thread from the
+/// handing to the join (its other work), and nanoseconds it waited at the join.
+static SCHEDULING: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// The line of [`SCHEDULING`], per frame, for the frame-rate lines.
+#[cfg(feature = "diagnostics")]
+fn scheduling_line(frames: f64) {
+    let n: Vec<f64> = SCHEDULING.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let on = |b: bool| if b { "on" } else { "off" };
+    let (put_off, together, beside) = (flush_put_off(), shader_writes_together(), front_beside());
+    if !(put_off || together || beside) && n.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "flush scheduling per frame, the submitting thread: title writes that put a flush off (VEXPORT_FLUSH_PUT_OFF is {}) {:.1}, \
+         {:.0} refreshes carried past them, {:.1} that flushed as a refresh reads what they write, {:.1} flushes as a refresh carried \
+         past a write would be widened over it; runs of shader writes refreshed together (VEXPORT_SHADER_WRITES_TOGETHER is {}) {:.1}, \
+         {:.0} refreshes, {:.2} ms; refreshes in front handed beside (VEXPORT_FRONT_BESIDE is {}) {:.1}, {:.2} ms of other work meanwhile, \
+         {:.2} ms waiting at the join",
+        on(put_off),
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        on(together),
+        n[4],
+        n[5],
+        n[6] / 1e6,
+        on(beside),
+        n[7],
+        n[8] / 1e6,
+        n[9] / 1e6,
+    );
+}
+
+/// From `steps[at]`, a step that gives a copy to shaders: where the run of
+/// steps that write no title memory and run no code ends (shader writes,
+/// refreshes, fills, textures), and the copies (by address, in order, once
+/// each) its shader writes give to shaders, in `copies`
+/// ([`shader_writes_together`]).
+fn shader_write_run(steps: &[Step], at: usize, copies: &mut Vec<usize>) -> usize {
+    shader_write_run_of(steps, at, copies, |step| match step {
+        Step::GpuWrite(shadow, ..) => RunStep::Gives(std::sync::Arc::as_ptr(shadow) as usize),
+        Step::Refresh(..) | Step::Fill(..) | Step::Texture(_) => RunStep::Within,
+        _ => RunStep::Ends,
+    })
+}
+
+/// The copies a run of shader writes gives to shaders at most
+/// ([`shader_write_run`]).
+const SHADER_RUN_MOST: usize = 256;
+
+/// What a step is to a run of shader writes ([`shader_write_run_of`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RunStep {
+    /// It gives this copy (by address) to shaders.
+    Gives(usize),
+    /// It writes no title memory and runs no code.
+    Within,
+    /// It may write title memory, or runs code: the run ends before it.
+    Ends,
+}
+
+/// [`shader_write_run`] over any steps, `kind` saying what each is to the run.
+fn shader_write_run_of<S>(steps: &[S], at: usize, copies: &mut Vec<usize>, kind: impl Fn(&S) -> RunStep) -> usize {
+    copies.clear();
+    let mut end = at;
+    for step in &steps[at..] {
+        match kind(step) {
+            RunStep::Gives(key) => {
+                if !copies.contains(&key) {
+                    // (A run of very many ends here; the next shader write
+                    // past it begins another.)
+                    if copies.len() == SHADER_RUN_MOST {
+                        break;
+                    }
+                    copies.push(key);
+                }
+            }
+            RunStep::Within => {}
+            RunStep::Ends => break,
+        }
+        end += 1;
+    }
+    end
 }
 
 /// Whether a flush's refreshes that ask the guards are joined into runs of
@@ -12338,6 +12637,8 @@ impl Batch {
     /// With [`batch_kept`]: emptied (the room kept) for the thread's next
     /// submission.
     fn give_back(mut self) {
+        self.settle_beside();
+        self.put_off.reset();
         self.refreshes.clear();
         self.index.clear();
         self.textures.clear();
@@ -12413,16 +12714,24 @@ impl Batch {
         if held && self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
-        match self.index.get(&key) {
-            Some(&at) => {
+        if let Some(&at) = self.index.get(&key) {
+            let r = &self.refreshes[at];
+            let (old, new) = ((r.1, r.2), (r.1.min(address), r.2.max(end)));
+            // (`flush_put_off`: gathered before a write that put a flush off,
+            // it is not widened over what that write changed; everything
+            // pending is flushed first, as the write would have, and this
+            // range is gathered anew.)
+            if !self.put_off.widens_over(key, old, new) {
                 let r = &mut self.refreshes[at];
-                (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                (r.1, r.2) = new;
+                return;
             }
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push((shadow.clone(), address, end));
-            }
+            SCHEDULING[3].fetch_add(1, Ordering::Relaxed);
+            self.flush();
         }
+        self.index.insert(key, self.refreshes.len());
+        self.refreshes.push((shadow.clone(), address, end));
+        self.put_off.made(key);
     }
 
     /// Whether `[from, to)` of the copy `key` is read whole by its refreshes:
@@ -12539,19 +12848,15 @@ impl Batch {
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        self.settle_beside();
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
             self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some((shadow, from, to)) = self.take_pending(std::sync::Arc::as_ptr(shadow) as usize) else {
             return;
         };
-        let (shadow, from, to) = self.refreshes.swap_remove(at);
-        // The last entry took its place.
-        if let Some(moved) = self.refreshes.get(at) {
-            self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
-        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let wc = self.wc.as_deref();
@@ -12565,6 +12870,93 @@ impl Batch {
             SPLIT[9].fetch_add(ns, Ordering::Relaxed);
             SPLIT[10].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// The pending refresh of the copy `key` (by address), taken out.
+    fn take_pending(&mut self, key: usize) -> Option<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        let at = self.index.remove(&key)?;
+        let taken = self.refreshes.swap_remove(at);
+        // The last entry took its place.
+        if let Some(moved) = self.refreshes.get(at) {
+            self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
+        }
+        self.put_off.born.remove(&key);
+        Some(taken)
+    }
+
+    /// With [`shader_writes_together`], before the first of a run of steps
+    /// that give copies to shaders ([`shader_write_run`]): the pending
+    /// refreshes of `copies` (by address) are done together, on the helper
+    /// threads, when two or more are; each step's [`Batch::flush_one`] then
+    /// finds its copy's done (and does what was gathered for it since).
+    fn flush_together(&mut self, copies: &[usize]) {
+        self.settle_beside();
+        if copies.iter().filter(|key| self.index.contains_key(key)).take(2).count() < 2 {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let due: Vec<_> = copies.iter().filter_map(|&key| self.take_pending(key)).collect();
+        let n = due.len();
+        let wc = self.wc.clone();
+        let light = crate::watch::light();
+        let ahead = n > 1;
+        if ahead {
+            let ranges = self.asked_of(&due);
+            crate::watch::ask_ahead(&ranges);
+        }
+        let before = PREPARING[0].load(Ordering::Relaxed);
+        crate::shadow::wide_each(n, move |i| {
+            let (shadow, from, to) = &due[i];
+            if !(light && Self::nothing_new_cut(wc.as_deref(), shadow, *from, *to)) {
+                Self::update_cut(wc.as_deref(), shadow, *from, *to);
+            }
+        });
+        if ahead {
+            crate::watch::ask_ahead_done();
+        }
+        // The time counted is the time it took, not the threads' sum.
+        let took = started.elapsed();
+        let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
+        PREPARING[0].fetch_sub(summed.saturating_sub(took.as_micros() as u64), Ordering::Relaxed);
+        SCHEDULING[4].fetch_add(1, Ordering::Relaxed);
+        SCHEDULING[5].fetch_add(n as u64, Ordering::Relaxed);
+        SCHEDULING[6].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            let ns = took.as_nanos() as u64;
+            SPLIT[6].fetch_add(ns, Ordering::Relaxed);
+            SPLIT[9].fetch_add(ns, Ordering::Relaxed);
+            SPLIT[10].fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// With [`front_beside`]: the refreshes in front handed to the helper
+    /// threads are joined (what no helper took is run here), before anything
+    /// that reads a copy or writes title memory.
+    fn settle_beside(&mut self) {
+        let Some(mut beside) = self.beside.take() else {
+            return;
+        };
+        let meanwhile = beside.handed.elapsed();
+        let waiting = std::time::Instant::now();
+        std::mem::replace(&mut beside.join, crate::shadow::WideJoin::none()).join();
+        beside.clock.end(beside.pieces);
+        if std::mem::take(&mut beside.ahead) {
+            crate::watch::ask_ahead_done();
+        }
+        let waited = waiting.elapsed();
+        // The submitting thread's time on it: before the handing, and the
+        // wait at the join (its work meanwhile is counted where it is done),
+        // not the threads' sum.
+        let own = std::time::Duration::from_nanos(beside.own) + waited;
+        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(beside.before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        PREPARING[0].fetch_add(own.as_micros() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        SPLIT[6].fetch_add(own.as_nanos() as u64, Ordering::Relaxed);
+        SCHEDULING[8].fetch_add(meanwhile.as_nanos() as u64, Ordering::Relaxed);
+        SCHEDULING[9].fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
@@ -12592,6 +12984,8 @@ impl Batch {
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
+        // (`flush_put_off`: where is not known.)
+        self.put_off.written(None);
         self.ahead.clear();
         self.textures.clear();
     }
@@ -12600,14 +12994,49 @@ impl Batch {
     /// `[at, at + len)` and nothing else (a title's buffer copy, a copy at its
     /// place): with [`copy_scoped`] only the copies refreshed ahead whose range
     /// that write may change are refreshed again by the steps behind it.
+    ///
+    /// With [`flush_put_off`] the refreshes pending are flushed only if one of
+    /// them reads what the write may change ([`Batch::put_off`]); the textures
+    /// due are brought up to date either way.
     fn title_written_at(&mut self, at: usize, len: usize) {
-        if !copy_scoped() {
+        let (scoped, put_off) = (copy_scoped(), flush_put_off());
+        if !scoped && !put_off {
             self.title_written();
             return;
         }
-        self.flush();
+        let places = written_places(at, len);
+        match places.as_deref() {
+            Some(places) if put_off && self.put_off(places) => self.refresh_textures(),
+            _ => self.flush(),
+        }
+        if put_off {
+            self.put_off.written(places.as_deref());
+        }
         self.textures.clear();
-        self.forget_ahead(written_places(at, len).as_deref());
+        if scoped {
+            self.forget_ahead(places.as_deref());
+        } else {
+            self.ahead.clear();
+        }
+    }
+
+    /// [`flush_put_off`], before a write of `places` (in order, joined):
+    /// whether no pending refresh reads any of them, and the flush is put off
+    /// (the write noted for [`Batch::add`]); `false`: one does, and everything
+    /// is to be flushed now.
+    fn put_off(&mut self, places: &[(usize, usize)]) -> bool {
+        self.settle_beside();
+        if self.refreshes.is_empty() {
+            return true;
+        }
+        if self.refreshes.iter().any(|(_, from, to)| touches(places, *from, *to)) {
+            SCHEDULING[2].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.put_off.put_off();
+        SCHEDULING[0].fetch_add(1, Ordering::Relaxed);
+        SCHEDULING[1].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
+        true
     }
 
     /// The copies refreshed ahead whose range touches `places` (in order,
@@ -12633,6 +13062,7 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        self.settle_beside();
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
         // Renderer port #6: each list's part made on the threads beside, and
@@ -12888,6 +13318,15 @@ impl Batch {
         if alone {
             // (Looked at in full above, `!many`.)
             (0..pieces).for_each(work);
+        } else if pieces >= 2 && front_beside() {
+            // `front_beside`: the helpers refresh while this thread goes on
+            // through the lists' steps; joined before the first that does
+            // work (`settle_beside`), with the asking ahead's end.
+            self.settle_beside();
+            let join = crate::shadow::wide_each_begin(pieces, work);
+            SCHEDULING[7].fetch_add(1, Ordering::Relaxed);
+            self.beside = Some(Beside { join, clock, pieces, ahead, handed: std::time::Instant::now(), own: started.elapsed().as_nanos() as u64, before });
+            return;
         } else {
             crate::shadow::wide_each(pieces, work);
             clock.end(pieces);
@@ -12908,6 +13347,7 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        self.settle_beside();
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
@@ -12956,6 +13396,7 @@ impl Batch {
 
     /// The fills noted are done.
     fn fill(&mut self) {
+        self.settle_beside();
         // Below this many the threads cost more than they save.
         const FEW: usize = 96;
         const PART: usize = 64;
@@ -12983,6 +13424,7 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
+        self.settle_beside();
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
@@ -13000,6 +13442,8 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        // (Everything pending goes now: no write stands behind any of it.)
+        self.put_off.clear();
         if self.refreshes.is_empty() {
             return;
         }
@@ -15895,6 +16339,307 @@ mod refresh_tests {
             crate::watch::ask_once_end();
         }
         assert!(quick > looked / 4 && quick <= full, "set aside early {quick} of {looked}, the full look {full}");
+    }
+
+    /// A title buffer copy at its step, as `HostList::run_deferred` does it on
+    /// the CPU: the batch told first, then the bytes, then the journal.
+    fn title_copy(batch: &mut Batch, dst: usize, src: &[u8]) {
+        batch.fill();
+        batch.title_written_at(dst, src.len());
+        super::copy_mapped(dst as *mut u8, src.as_ptr(), src.len(), true);
+        crate::watch::wrote(dst, src.len());
+        crate::shadow::ours_wrote(dst, src.len());
+    }
+
+    /// One step of [`put_off_round`]: a refresh of a copy (its index, offset
+    /// in it, bytes) or a title copy (offset in the region, bytes).
+    enum PutOffStep {
+        Refresh(usize, usize, usize),
+        Write(usize, Vec<u8>),
+    }
+
+    /// `steps` over the copies of one side (`copies`, over `region`), in one
+    /// batch, the last flush at the end; `crate::policy::Strategy::FlushPutOff`
+    /// as `on` says.
+    fn put_off_round(copies: &[(Arc<Shadow>, *mut u8)], region: usize, steps: &[PutOffStep], on: bool) {
+        super::PUT_OFF_IN_TEST.set(Some(on));
+        let mut batch = Batch::default();
+        for step in steps {
+            match step {
+                PutOffStep::Refresh(i, from, n) => {
+                    let shadow = &copies[*i].0;
+                    batch.add(shadow, shadow.span().0 as usize + from, *n);
+                }
+                PutOffStep::Write(at, bytes) => title_copy(&mut batch, region + at, bytes),
+            }
+        }
+        batch.flush();
+        super::PUT_OFF_IN_TEST.set(None);
+    }
+
+    /// `crate::policy::Strategy::FlushPutOff`: whatever the title's buffer
+    /// copies write where between the refreshes, every refreshed range of
+    /// every copy holds, after the submission, what it holds when each write
+    /// flushes everything before it (two sides of title memory alike, one each
+    /// way); a range no later write touches holds title memory; and writes did
+    /// put flushes off, and carried refreshes were flushed for a write they
+    /// read and for a widening over a write.
+    #[test]
+    fn refreshes_put_off_past_title_writes_hold_what_flushing_holds() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut random = Random(0xF1A5_4B07_0FF0_2026);
+        const LEN: usize = 32 * PAGE;
+        let counted = || [0, 2, 3].map(|i| super::SCHEDULING[i].load(Relaxed));
+        let before = counted();
+        for view in [false, true] {
+            // Two sides, alike: put off, and flushed at every write.
+            let sides = [title_low(LEN, view), title_low(LEN, view)];
+            let layout: Vec<(usize, usize)> = (0..24)
+                .map(|_| {
+                    let at = random.below(LEN - 4 * PAGE) + 1 + random.below(63);
+                    (at, 100 + random.below(3 * PAGE))
+                })
+                .collect();
+            let copies: Vec<Vec<(Arc<Shadow>, *mut u8)>> = sides
+                .iter()
+                .map(|&region| {
+                    layout
+                        .iter()
+                        .map(|&(at, bytes)| {
+                            let data = memory(bytes);
+                            (Shadow::unbacked((region + at) as u64, data, bytes as u64, false), data)
+                        })
+                        .collect()
+                })
+                .collect();
+            for round in 0..80 {
+                // The title's threads wrote here and there, alike on both sides.
+                for _ in 0..random.below(6) {
+                    let at = random.below(LEN - 64);
+                    let bytes: Vec<u8> = (0..1 + random.below(60)).map(|_| random.below(256) as u8).collect();
+                    for &region in &sides {
+                        for (i, &b) in bytes.iter().enumerate() {
+                            // SAFETY: the test's own title memory.
+                            unsafe { ((region + at + i) as *mut u8).write_volatile(b) };
+                        }
+                    }
+                }
+                // Refreshes of random ranges, now and then a title copy: mostly
+                // away from what is pending, sometimes into a copy's range.
+                let mut steps = Vec::new();
+                let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+                for _ in 0..20 + random.below(40) {
+                    if random.below(5) == 0 {
+                        let (at, n) = if random.below(3) == 0 {
+                            let (start, bytes) = layout[random.below(layout.len())];
+                            (start + random.below(bytes), 1 + random.below(200))
+                        } else {
+                            (random.below(LEN - 300), 1 + random.below(200))
+                        };
+                        let bytes: Vec<u8> = (0..n).map(|_| random.below(256) as u8).collect();
+                        steps.push(PutOffStep::Write(at, bytes));
+                        continue;
+                    }
+                    let i = random.below(layout.len());
+                    let len = layout[i].1;
+                    let from = if random.below(2) == 0 { 0 } else { random.below(len) };
+                    let n = 1 + random.below(len - from);
+                    ranges.push((i, from, n, steps.len()));
+                    steps.push(PutOffStep::Refresh(i, from, n));
+                }
+                let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+                let asked: Vec<(usize, usize)> =
+                    sides.iter().flat_map(|&region| layout.iter().map(move |&(at, n)| (region + at, region + at + n))).collect();
+                crate::watch::ask_once(&asked);
+                put_off_round(&copies[1], sides[1], &steps, false);
+                put_off_round(&copies[0], sides[0], &steps, true);
+                crate::watch::ask_once_end();
+                drop(one);
+                for &(i, from, n, at) in &ranges {
+                    let (on, off) = (copies[0][i].1, copies[1][i].1);
+                    // SAFETY: the copies' own memory, inside them.
+                    let same = unsafe { std::slice::from_raw_parts(on.add(from), n) == std::slice::from_raw_parts(off.add(from), n) };
+                    assert!(same, "view {view} round {round}: copy {i} {from:#x}+{n:#x} differs put off and flushed");
+                    let start = layout[i].0;
+                    let written_after = steps[at..].iter().any(|s| match s {
+                        PutOffStep::Write(w, bytes) => *w < start + from + n && start + from < w + bytes.len(),
+                        PutOffStep::Refresh(..) => false,
+                    });
+                    if !written_after {
+                        let shadow = &copies[0][i].0;
+                        assert!(holds(shadow, on, sides[0] + start + from, n), "view {view} round {round}: copy {i} {from:#x}+{n:#x}");
+                    }
+                }
+            }
+        }
+        let after = counted();
+        assert!(after[0] > before[0], "no write put a flush off");
+        assert!(after[1] > before[1], "no write flushed for a refresh that reads it");
+        assert!(after[2] > before[2], "no refresh carried past a write was widened over it");
+    }
+
+    /// [`super::PutOff::widens_over`]: growth counts only for a refresh made
+    /// before a write that put a flush off, and over any place written.
+    #[test]
+    fn a_pending_refresh_is_widened_only_over_places_written_before_it() {
+        let mut put_off = super::PutOff::default();
+        let (a, b) = (0x1000, 0x2000);
+        // Nothing put off: anything goes.
+        put_off.written(Some(&[(300, 400)]));
+        assert!(!put_off.widens_over(a, (100, 200), (0, 1000)));
+        // A write puts a flush off: `a` was made before it, `b` after it.
+        put_off.written(Some(&[(5000, 5100)]));
+        put_off.put_off();
+        put_off.made(b);
+        assert!(!put_off.widens_over(a, (100, 200), (100, 200)));
+        assert!(!put_off.widens_over(a, (100, 200), (50, 300)));
+        // Over that write, and over the one before it.
+        assert!(put_off.widens_over(a, (100, 200), (50, 5001)));
+        assert!(put_off.widens_over(a, (100, 200), (50, 301)));
+        assert!(put_off.widens_over(a, (500, 600), (399, 600)));
+        assert!(!put_off.widens_over(a, (500, 600), (400, 4000)));
+        assert!(!put_off.widens_over(b, (100, 200), (50, 6000)));
+        // Another: `b` is older than it.
+        put_off.put_off();
+        assert!(put_off.widens_over(b, (100, 200), (100, 350)));
+        assert!(!put_off.widens_over(b, (100, 200), (100, 250)));
+        // Flushed: nothing is carried; written where is not known: any growth.
+        put_off.clear();
+        assert!(!put_off.widens_over(a, (100, 200), (0, 1 << 20)));
+        put_off.written(None);
+        put_off.put_off();
+        assert!(put_off.widens_over(a, (100, 200), (100, 201)));
+        put_off.reset();
+        assert!(!put_off.widens_over(a, (100, 200), (0, 1 << 20)));
+    }
+
+    /// [`super::shader_write_run_of`]: from a shader write up to the first step
+    /// that may write title memory or run code, each copy given to shaders once,
+    /// in order.
+    #[test]
+    fn a_run_of_shader_writes_ends_where_title_memory_may_be_written() {
+        use super::RunStep::{Ends, Gives, Within};
+        let steps = [Gives(1), Within, Gives(2), Gives(1), Within, Gives(3), Ends, Gives(4)];
+        let mut copies = Vec::new();
+        assert_eq!(super::shader_write_run_of(&steps, 0, &mut copies, |s| *s), 6);
+        assert_eq!(copies, [1, 2, 3]);
+        assert_eq!(super::shader_write_run_of(&steps, 3, &mut copies, |s| *s), 6);
+        assert_eq!(copies, [1, 3]);
+        assert_eq!(super::shader_write_run_of(&steps, 7, &mut copies, |s| *s), 8);
+        assert_eq!(copies, [4]);
+        // A run of very many copies ends at the first beyond the most.
+        let many: Vec<_> = (0..super::SHADER_RUN_MOST + 5).map(Gives).collect();
+        assert_eq!(super::shader_write_run_of(&many, 0, &mut copies, |s| *s), super::SHADER_RUN_MOST);
+        assert_eq!(copies.len(), super::SHADER_RUN_MOST);
+    }
+
+    /// `crate::policy::Strategy::ShaderWritesTogether`: the pending refreshes
+    /// of the copies named are done together and hold title memory; those of
+    /// other copies stay pending; with fewer than two named pending nothing is
+    /// done; the last flush does the rest.
+    #[test]
+    fn refreshes_done_together_hold_title_memory_and_leave_the_others() {
+        let mut random = Random(0x70_6E74_4E72_2026);
+        const LEN: usize = 24 * PAGE;
+        let regions = [title_low(LEN, false), title_low(LEN, true)];
+        let copies = scattered(&regions, LEN, 40, &mut random);
+        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
+        for round in 0..40 {
+            scribble(&regions, LEN, &mut random);
+            let ranges = ranges_of(&copies, &mut random);
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            crate::watch::ask_once(&ranges.iter().map(|r| (r.1, r.1 + r.2)).collect::<Vec<_>>());
+            let mut batch = Batch::default();
+            for (shadow, at, n, _) in &ranges {
+                batch.add(shadow, *at, *n);
+            }
+            let named: Vec<usize> = ranges.iter().filter(|_| random.below(3) == 0).map(|r| key(&r.0)).collect();
+            let pending = batch.refreshes.len();
+            batch.flush_together(&named);
+            let done = named.len();
+            if done >= 2 {
+                assert_eq!(batch.refreshes.len(), pending - done, "round {round}");
+                for (shadow, at, n, data) in ranges.iter().filter(|r| named.contains(&key(&r.0))) {
+                    assert!(holds(shadow, *data, *at, *n), "round {round}: {at:#x}+{n:#x}");
+                    assert!(!batch.index.contains_key(&key(shadow)));
+                }
+            } else {
+                assert_eq!(batch.refreshes.len(), pending, "round {round}: fewer than two named, yet some were done");
+            }
+            for (shadow, _, _, _) in ranges.iter().filter(|r| !named.contains(&key(&r.0))) {
+                assert!(batch.index.contains_key(&key(shadow)), "round {round}: an unnamed copy's refresh was done");
+            }
+            batch.flush();
+            crate::watch::ask_once_end();
+            drop(one);
+            for (shadow, at, n, data) in &ranges {
+                assert!(holds(shadow, *data, *at, *n), "round {round}: {at:#x}+{n:#x}");
+            }
+        }
+    }
+
+    /// `crate::policy::Strategy::FrontBeside`: the refreshes in front handed
+    /// to the helpers are joined before a title copy writes what they read
+    /// (each copy holds the bytes from before the write, not after), and
+    /// before the batch is let go; and they were handed over.
+    #[test]
+    fn refreshes_in_front_beside_are_joined_before_a_title_write() {
+        use std::sync::atomic::Ordering::Relaxed;
+        super::BESIDE_IN_TEST.set(Some(true));
+        let mut random = Random(0xBE51_DE00_F00D_2026);
+        const LEN: usize = 48 * PAGE;
+        let regions = [title_low(LEN, false), title_low(LEN, true)];
+        let copies = scattered(&regions, LEN, 120, &mut random);
+        let handed = super::SCHEDULING[7].load(Relaxed);
+        for round in 0..30 {
+            scribble(&regions, LEN, &mut random);
+            // Every copy written through: each refresh copies.
+            for (shadow, _) in &copies {
+                let (at, n) = shadow.span();
+                for i in (0..n as usize).step_by(997) {
+                    // SAFETY: the test's own title memory.
+                    unsafe { ((at as usize + i) as *mut u8).write_volatile((round + i) as u8) };
+                }
+            }
+            let ranges: Vec<(Arc<Shadow>, usize, usize, *mut u8)> =
+                copies.iter().map(|(s, d)| (s.clone(), s.span().0 as usize, s.span().1 as usize, *d)).collect();
+            // What title memory holds before the write.
+            let was: Vec<Vec<u8>> = ranges
+                .iter()
+                // SAFETY: the test's own title memory.
+                .map(|(_, at, n, _)| unsafe { std::slice::from_raw_parts(*at as *const u8, *n) }.to_vec())
+                .collect();
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            crate::watch::ask_once(&ranges.iter().map(|r| (r.1, r.1 + r.2)).collect::<Vec<_>>());
+            let mut batch = Batch::default();
+            let spans = ranges.iter().map(|(s, at, n, _)| (s.clone(), *at, at + n)).collect();
+            batch.refresh_spans(spans, Vec::new(), crate::timeline::span("a test's refreshes in front"));
+            if round % 3 == 2 {
+                // Let go of without a step: joined as it goes.
+                drop(batch);
+                crate::watch::ask_once_end();
+                drop(one);
+                for (shadow, at, n, data) in &ranges {
+                    assert!(holds(shadow, *data, *at, *n), "round {round}: {at:#x}+{n:#x}");
+                }
+                continue;
+            }
+            // A title copy over the middle of one of them, at once.
+            let (_, at, n, _) = &ranges[random.below(ranges.len())];
+            let bytes = vec![0xA5 ^ round as u8; (*n / 2).max(1)];
+            title_copy(&mut batch, at + n / 4, &bytes);
+            batch.flush();
+            crate::watch::ask_once_end();
+            drop(one);
+            for ((shadow, at, n, data), was) in ranges.iter().zip(&was) {
+                let start = shadow.span().0 as usize;
+                // SAFETY: the copy's own memory, inside it.
+                let held = unsafe { std::slice::from_raw_parts(data.add(at - start), *n) };
+                assert!(held == &was[..], "round {round}: {at:#x}+{n:#x} took bytes written after the refreshes in front");
+            }
+        }
+        assert!(super::SCHEDULING[7].load(Relaxed) > handed, "nothing was handed to the helpers beside");
+        super::BESIDE_IN_TEST.set(None);
     }
 
     /// [`submission`] with `crate::policy::Strategy::RefreshEarly` on, every

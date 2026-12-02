@@ -118,6 +118,15 @@ pub(crate) enum Strategy {
     /// With the relay, once the pieces of copies in the card's memory to fetch are known, the memory flights may
     /// write no longer holds the rest of what the landing flights declared there, so a wait for a read of it ends.
     WrittenEarly,
+    /// A step that writes title memory at a known place flushes the pending refreshes only when one of them reads
+    /// what it may change; the others wait for the next flush.
+    FlushPutOff,
+    /// At a shader write, the pending refreshes of the copies the run of shader writes from there gives to shaders
+    /// are done together on the helper threads, not one at a time.
+    ShaderWritesTogether,
+    /// A submission's refreshes in front of its steps run on the helper threads while the submitting thread goes
+    /// through its lists' steps, up to the first step that does work.
+    FrontBeside,
 }
 
 /// One row of [`TABLE`].
@@ -136,7 +145,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 27] = [
+pub(crate) static TABLE: [Row; 30] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -380,6 +389,33 @@ pub(crate) static TABLE: [Row; 27] = [
         what: "with the relay: as soon as the thread that lands flights knows which pieces of copies in the card's memory it fetches for the flights it lands (the compare's flags, after the card ran them), the title memory flights may write (the line's written ranges, which a submission that reads title memory waits on: VEXPORT_RELAY=2's waits for reads, memory values, the steps done on the card) keeps of those flights' declared writes to such copies only the pieces fetched; what they declared in copies in the PC's memory and in textures read back stays, as do the flights still on the card, and waiters look again at once. A read of title memory that a landing flight was declared to write but did not change goes on while the fetch and merge run, not after the whole landing (host/waits.rs narrowed; host.rs relay_land, relay_card_back; asked at each landing, so VEXPORT_AB switches it by turns; the waits line counts the narrowings and the MB let go). Off by default: it lets submissions be prepared earlier, resting on the compare's flags as the copy-back already does",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::FlushPutOff,
+        switch: "VEXPORT_FLUSH_PUT_OFF",
+        class: None,
+        job: Job::Up,
+        on_by_default: false,
+        what: "with the submission's one asking (VEXPORT_ASK_ONCE), a step that writes title memory at a known place (a title's buffer copy done on the CPU, a copy at its place) flushes the refreshes gathered before it only if one of them reads a byte of what it may write (written_places: its bytes and every page the title shows them at; too many places: all are flushed, as before); else they stay pending, and the next flush does them with the refreshes gathered after the write: fewer, larger flushes, each a fork and join of the helper threads less. A pending refresh is of title bytes the write did not change, so it copies the same bytes later; one of a copy gathered before such a write that a later refresh of the copy would widen over what was written is flushed first, with all others (host.rs Batch::title_written_at, put_off, add; asked at each write, so VEXPORT_AB switches it by turns; the preparing line's flush scheduling line counts writes that put a flush off, refreshes carried, and flushes made because a refresh read what was written)",
+        measured: "not measured yet",
+    },
+    Row {
+        strategy: Strategy::ShaderWritesTogether,
+        switch: "VEXPORT_SHADER_WRITES_TOGETHER",
+        class: None,
+        job: Job::Up,
+        on_by_default: false,
+        what: "at a step that gives a range of a copy to shaders (the preparing line's refreshes one at a time before shader writes), the pending refreshes of every copy that the run of such steps from there gives to shaders (up to the first step that is neither that, a refresh, a fill nor a texture: nothing in the run writes title memory or runs code) are done together on the helper threads when two or more are pending, not each alone on the submitting thread at its own step; each copy's step then finds its refresh done, refreshes only what was gathered for it since, and snapshots as before. Title memory does not change within the run, so each copy gets the same bytes, and a copy's refresh still comes before its own snapshot (host.rs Batch::flush_together, shader_write_run, run_deferred; asked at each shader write, so VEXPORT_AB switches it by turns)",
+        measured: "not measured yet",
+    },
+    Row {
+        strategy: Strategy::FrontBeside,
+        switch: "VEXPORT_FRONT_BESIDE",
+        class: None,
+        job: Job::Up,
+        on_by_default: false,
+        what: "the refreshes a submission makes in front of its steps (VEXPORT_REFRESH_FRONT, or with VEXPORT_JOIN_PARTS), when handed to the helper threads, run there while the submitting thread goes on through its lists' steps; it joins them (runs what no helper took, waits for the rest) before the first step that does work: a title's buffer copy, a fill done, a copy at its place, a step of ours, a shader write's refresh and snapshot, a texture or plane brought up, the last flush, or anything else the batch does. Until then it only gathers refreshes and textures, so nothing it does reads a copy being refreshed or writes title memory (host.rs Batch::refresh_spans, settle_beside; shadow.rs wide_each_begin; asked at each submission's front, so VEXPORT_AB switches it by turns; the flush scheduling line gives the submitting thread's time beside and its wait at the join)",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -550,6 +586,18 @@ mod tests {
             assert_eq!(
                 (row.switch, row.on_by_default, row.class, row.job, row.measured),
                 (switch, on, None, super::Job::Back, "not measured yet")
+            );
+        }
+        // The submitting thread's refresh scheduling: all off until a run says.
+        for (strategy, switch) in [
+            (Strategy::FlushPutOff, "VEXPORT_FLUSH_PUT_OFF"),
+            (Strategy::ShaderWritesTogether, "VEXPORT_SHADER_WRITES_TOGETHER"),
+            (Strategy::FrontBeside, "VEXPORT_FRONT_BESIDE"),
+        ] {
+            let row = &TABLE[strategy as usize];
+            assert_eq!(
+                (row.switch, row.on_by_default, row.class, row.job, row.measured),
+                (switch, false, None, super::Job::Up, "not measured yet")
             );
         }
     }
