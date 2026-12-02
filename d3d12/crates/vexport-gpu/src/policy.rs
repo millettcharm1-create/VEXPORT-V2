@@ -102,6 +102,9 @@ pub(crate) enum Strategy {
     /// With `VEXPORT_INPLACE` on, a title texture whose console layout is the host's row-major one (linear, one 2D
     /// level, one layer) is a texture placed over its title memory, read where it lies: no staging, no upload.
     InPlaceTextures,
+    /// A guarded block that askings found written at several askings in a row stays open (not made read-only) for
+    /// frames that double while it goes on so, told written at every asking.
+    GuardStayOpen,
 }
 
 /// One row of [`TABLE`].
@@ -120,7 +123,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 22] = [
+pub(crate) static TABLE: [Row; 23] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -319,6 +322,15 @@ pub(crate) static TABLE: [Row; 22] = [
         what: "with VEXPORT_INPLACE on (1 or 2), a title texture the title fills whose console layout is the host's row-major one (linear, 2D, one level, one layer, one sample, not block-compressed, not a depth format, no other view in another format over it, starting on a 64 KiB line, rows of the same bytes and pitch as the host's row-major footprint) in private memory committed whole is a row-major cross-adapter texture placed in a heap opened over that memory (OpenExistingHeapFromAddress1), if the card samples such textures (CrossAdapterRowMajorTextureSupported): the card reads the title's bytes where they lie, so the title's CPU writes are seen at the next submission with no staging buffer, hash, detiling or upload, and the title's copies into it land in its memory (no zeros first, no copy-back). Every other texture keeps the staged path (inplace.rs texture_shape, rows_match, place_texture, texture_for; resource.rs in_place_copy; texture.rs upload_from, staging, unchanged, zeros; decided when a host copy is made, so VEXPORT_AB switches only copies made after)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::GuardStayOpen,
+        switch: "VEXPORT_GUARD_STAY_OPEN",
+        class: None,
+        job: Job::Track,
+        on_by_default: false,
+        what: "a 64 KiB block of view memory that askings found written at VEXPORT_GUARD_STAY_OPEN_STREAK askings in a row (3: every asking copied it anyway) is not made read-only again: it stays open 2 frames, then 4, 8, ... up to VEXPORT_GUARD_STAY_OPEN_FRAMES (32) while each probe after a stay finds it written again, told written at every asking as a resting block is (so no write is missed), and the other views of its page stay open with it; an asking that finds it clean ends its record. Saves a change of protection at each asking of such a block and the title's fault after it (watch/stay.rs keeps_open, asked; watch.rs guard, guard_shared, protect_alias; asked at each asking, so VEXPORT_AB switches it by turns)",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -463,6 +475,11 @@ mod tests {
         assert_eq!(
             (runs.switch, runs.on_by_default, runs.class, runs.job, runs.measured),
             ("VEXPORT_REGUARD_RUNS", false, None, super::Job::Track, "not measured yet")
+        );
+        let stay = &TABLE[Strategy::GuardStayOpen as usize];
+        assert_eq!(
+            (stay.switch, stay.on_by_default, stay.class, stay.job, stay.measured),
+            ("VEXPORT_GUARD_STAY_OPEN", false, None, super::Job::Track, "not measured yet")
         );
         let textures = &TABLE[Strategy::InPlaceTextures as usize];
         assert_eq!(

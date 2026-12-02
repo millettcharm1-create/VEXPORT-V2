@@ -38,6 +38,9 @@ pub(crate) mod keep;
 /// A submission's one asking made on a thread of its own, beside the refreshes (`VEXPORT_ASK_BESIDE`).
 pub(crate) mod beside;
 
+/// Guards left open by what the askings found, not by time (`VEXPORT_GUARD_STAY_OPEN`).
+pub(crate) mod stay;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -2282,6 +2285,7 @@ fn port6_count(what: usize, n: u64) {
 
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
+    stay::line(frames);
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     if !port_guard() && n.iter().all(|&v| v == 0.0) {
         return;
@@ -4131,6 +4135,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 // Nothing written, mapped or new since the range was last taken.
                 #[cfg(feature = "diagnostics")]
                 tally(3, 1);
+                stay::asked(first, last, &[]);
                 return Some(Vec::new());
             }
         }
@@ -4178,6 +4183,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     would_leave(&written, &cpu, cpu_on);
+    stay::asked(first, last, &written);
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
@@ -4207,7 +4213,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&g, block, block + 1, None) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) && !stay::keeps_open(block) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect(&g, from, to);
@@ -4256,6 +4262,7 @@ fn guard_shared(
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     would_leave(&written, cpu, cpu_on);
+    stay::asked(first, last, &written);
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
@@ -4280,7 +4287,7 @@ fn guard_shared(
             if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) && !stay::keeps_open(block) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect_claimed(&g, from, to);
@@ -4452,7 +4459,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     if g.protected.contains(block) {
         return true;
     }
-    if g.left_alone(block) || g.rests(block, rest()) {
+    if g.left_alone(block) || g.rests(block, rest()) || stay::staying(block) {
         return false;
     }
     // Ahead of the protection.
@@ -5561,6 +5568,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 
 /// What [`title_memory_changed`] tells the rest of the runtime, apart from the guards.
 fn title_memory_changed_outside(at: usize, len: usize) {
+    // What the askings found of the blocks there was of other pages.
+    stay::forget(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -5654,6 +5663,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if whole != 0 {
         crate::inplace::views_gone(at, whole);
         crate::inplace::title_memory_freeing(at, whole);
+        stay::forget(at / BLOCK, at.saturating_add(whole).div_ceil(BLOCK));
     }
     let mut g = guards();
     let first = at / BLOCK;
@@ -7342,6 +7352,89 @@ mod tests {
             keep::FRAME_IN_TEST.set(None);
             PORT_GUARD_IN_TEST.set(false);
         }
+    }
+
+    /// A block found written at every asking for a streak stays open (`VEXPORT_GUARD_STAY_OPEN`, [`stay`]): not
+    /// made read-only, so the title's writes through it do not fault, and told written at every asking, at both
+    /// views of its page (the other view, asked about for a copy of its own, cannot be clean while it is open). Once its stay is over it is made read-only (a probe); written again, it stays open at once, longer;
+    /// found clean, it is guarded as before. With the guards held alone and shared (renderer port #6).
+    #[test]
+    fn a_block_written_at_every_asking_stays_open() {
+        for port in [false, true] {
+            PORT_GUARD_IN_TEST.set(port);
+            stay::ON_IN_TEST.set(Some(true));
+            let mut frame = if port { 7000 } else { 6000 };
+            stay::FRAME_IN_TEST.set(Some(frame));
+            let (section, one, two) = two_views(BLOCK);
+            let page = |view: usize| view / PAGE;
+            let streak = usize::from(stay::streak());
+            // The first asking finds it written (never guarded): one of the streak.
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(!writable(one));
+            for _ in 1..streak - 1 {
+                // SAFETY (all): a view, opened by the handler.
+                unsafe { ((one + 8) as *mut u8).write(1) };
+                assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+                assert!(!writable(one), "within the streak: guarded as before");
+            }
+            unsafe { ((one + 8) as *mut u8).write(2) };
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(writable(one), "the streak is full: left open");
+            for _ in 0..3 {
+                unsafe { ((one + 8) as *mut u8).write(3) };
+                assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "told written at every asking");
+                assert!(writable(one), "no fault for the next write");
+                assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]), "the other view cannot be clean");
+                assert!(writable(one), "an asking of the other view leaves it open");
+                assert!(!published(one, one + BLOCK) && !published(two, two + BLOCK));
+            }
+            // Its stay is over: made read-only again, and told written once more.
+            frame += 2;
+            stay::FRAME_IN_TEST.set(Some(frame));
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(!writable(one));
+            // Written again: open at once.
+            unsafe { ((one + 8) as *mut u8).write(4) };
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(writable(one), "written after the probe: open again");
+            // Twice as long: still open after two frames.
+            frame += 2;
+            stay::FRAME_IN_TEST.set(Some(frame));
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(writable(one));
+            frame += 2;
+            stay::FRAME_IN_TEST.set(Some(frame));
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(!writable(one), "probed again");
+            // Not written since: clean, its record ends, guarded as before (both views).
+            assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
+            assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+            assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
+            assert!(!writable(one) && !writable(two));
+            unsafe { ((one + 8) as *mut u8).write(5) };
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(!writable(one), "a new streak begins: guarded");
+            drop_views(section, &[one, two], BLOCK);
+            stay::ON_IN_TEST.set(None);
+            stay::FRAME_IN_TEST.set(None);
+            PORT_GUARD_IN_TEST.set(false);
+        }
+    }
+
+    /// With the strategy off a block written at every asking is guarded at every asking, as before.
+    #[test]
+    fn with_stay_open_off_a_block_written_at_every_asking_is_guarded_each_time() {
+        stay::ON_IN_TEST.set(Some(false));
+        let (section, one, two) = two_views(BLOCK);
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        for n in 0..8u8 {
+            // SAFETY: a view, opened by the handler.
+            unsafe { ((one + 8) as *mut u8).write(n) };
+            assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+            assert!(!writable(one));
+        }
+        drop_views(section, &[one, two], BLOCK);
+        stay::ON_IN_TEST.set(None);
     }
 
     /// What is put in beside a guard is told at every view, once, and the

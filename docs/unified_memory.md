@@ -295,6 +295,20 @@ Ideas not built yet, from the measurements and the sources above:
     benchmark's rate holds); a quiet block the title writes between the plan and the run is guarded again by the run,
     as any asking of it would. To measure: `VEXPORT_AB=10,VEXPORT_REGUARD_RUNS` and the `A/B phase` lines, with the
     preparing line's "of the helpers' refreshes that copy" for each phase.
+- Leave guarded blocks the title writes between every two askings open, by askings and not by time. Built since,
+  off by default and not measured yet: `VEXPORT_GUARD_STAY_OPEN` (policy.rs `GuardStayOpen`, `watch/stay.rs`).
+  In gameplay (2026-12-01) the guards took ~440 faults a frame (CPU only 155, GPU read-only 171, shared 112) and made
+  14-29 MB a class read-only again. The rests there were (`VEXPORT_GUARD_REST`, `VEXPORT_GUARD_HOT`,
+  `VEXPORT_GPU_READ_ONLY_UPLOAD_ONCE`) go by the clock, so a block asked about a dozen times a frame and written once
+  is copied a dozen times while it rests. Here a block found written at `VEXPORT_GUARD_STAY_OPEN_STREAK` (3) askings in
+  a row, so copied at each anyway, is not made read-only: it stays open 2 frames, then 4, 8, ... up to
+  `VEXPORT_GUARD_STAY_OPEN_FRAMES` (32) while each probe (read-only again after a stay) finds it written again; an
+  asking that finds it clean ends its record. It is told written at every asking, as a resting block is, so no write is
+  missed. Its page's other views that no copy asks about (the CPU-only class's guards) stay open with it. Why not the
+  write watch instead of guards for such blocks: they are views of sections, which the kernel does not write-watch
+  (the reason the guards exist). A line of the frame lines, beside renderer port 6's (every build), says: stays begun, askings that left a
+  block open (a change of protection and a fault each, left out), probes, records ended. To measure:
+  `VEXPORT_AB=10,VEXPORT_GUARD_STAY_OPEN` and the class cost line's faults and MB made read-only per phase.
 
 ## The audit of 2026-12-01 (issue #1 of this repository)
 
