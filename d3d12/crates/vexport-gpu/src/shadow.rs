@@ -2830,6 +2830,63 @@ pub(crate) fn wide_each_threads(n: usize) -> usize {
     (wide_threads() + 1).min(n)
 }
 
+/// [`wide_each`] begun on the kept threads only: they are woken and take the numbers while this thread goes on
+/// with other work; [`WideJoin::join`] (or dropping it) runs here what no kept thread took yet and waits for the
+/// rest. Under two pieces, or with no kept thread, it is all done here, now. (host.rs `VEXPORT_FRONT_BESIDE`.)
+pub(crate) fn wide_each_begin(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> WideJoin {
+    let threads = wide_threads().min(n);
+    if n < 2 || threads == 0 {
+        (0..n).for_each(work);
+        return WideJoin(None);
+    }
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let jobs: Vec<Job> = (0..threads)
+        .map(|_| {
+            let (next, work) = (next.clone(), work.clone());
+            Box::new(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    work(i);
+                }
+            }) as Job
+        })
+        .collect();
+    let workers = workers();
+    WideJoin(Some(wide_queue(workers, jobs, threads)))
+}
+
+/// What [`wide_each_begin`] began, joined once.
+pub(crate) struct WideJoin(Option<Left>);
+
+impl WideJoin {
+    /// Runs here what no kept thread took, and returns when all of it is done.
+    pub(crate) fn join(mut self) {
+        self.finish();
+    }
+
+    /// One with nothing to join.
+    pub(crate) fn none() -> WideJoin {
+        WideJoin(None)
+    }
+
+    fn finish(&mut self) {
+        if let Some(left) = self.0.take() {
+            let _wide = crate::timeline::span("work spread over threads: joined");
+            wide_help(workers(), &left);
+        }
+    }
+}
+
+impl Drop for WideJoin {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
