@@ -105,6 +105,10 @@ pub(crate) enum Strategy {
     /// A guarded block that askings found written at several askings in a row stays open (not made read-only) for
     /// frames that double while it goes on so, told written at every asking.
     GuardStayOpen,
+    /// A new big title buffer copy wholly in GPU read-only memory is one buffer in card memory the CPU maps: the
+    /// refresh writes title memory straight into it, with no CPU side, no copy on the card and nothing recorded for
+    /// it before a submission.
+    GpuReadOnlyInBar,
 }
 
 /// One row of [`TABLE`].
@@ -123,7 +127,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 23] = [
+pub(crate) static TABLE: [Row; 24] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -331,6 +335,15 @@ pub(crate) static TABLE: [Row; 23] = [
         what: "a 64 KiB block of view memory that askings found written at VEXPORT_GUARD_STAY_OPEN_STREAK askings in a row (3: every asking copied it anyway) is not made read-only again: it stays open 2 frames, then 4, 8, ... up to VEXPORT_GUARD_STAY_OPEN_FRAMES (32) while each probe after a stay finds it written again, told written at every asking as a resting block is (so no write is missed), and the other views of its page stay open with it; an asking that finds it clean ends its record. Saves a change of protection at each asking of such a block and the title's fault after it (watch/stay.rs keeps_open, asked; watch.rs guard, guard_shared, protect_alias; asked at each asking, so VEXPORT_AB switches it by turns)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::GpuReadOnlyInBar,
+        switch: "VEXPORT_GPU_READ_ONLY_IN_BAR",
+        class: Some(Class::GpuReadOnly),
+        job: Job::Placement,
+        on_by_default: false,
+        what: "a new title buffer copy wholly in GPU read-only memory that would get a side in the card's memory (cards(), card_limits' least size or more) is instead one buffer in card memory the CPU maps (D3D12_HEAP_TYPE_GPU_UPLOAD, resizable BAR), with no CPU side: a refresh copies what the title wrote straight from title memory into it, one copy where there were two (title memory to the CPU side, and the CPU side to the card on the card, recorded by the submitting thread before each submission), and the copy is in no list of copies sent up (shadow.rs ro_bar_for, gpu_ro_bar_wanted, Shadow::copy_as). Same room as a card side (VEXPORT_CARD_BUFFERS_MB, the card budget's line); VEXPORT_GPU_READ_ONLY_IN_BAR_MB caps it (unset: no cap of its own). Only with VEXPORT_GPU_READ_ONLY_NO_BACK on when it is made; shader writes declared over such a copy are never copied back (the console cannot write GPU read-only memory) and the mapping is never read. What it gives up: as every copy with one side (windows, small title buffers), a refresh for the next submission writes the buffer that submissions in the air read; the title's CPU does not write what they still read, and the console's GPU cannot write such memory (decided when a copy is made, so VEXPORT_AB switches only copies made after)",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -485,6 +498,11 @@ mod tests {
         assert_eq!(
             (textures.switch, textures.on_by_default, textures.class, textures.job, textures.measured),
             ("VEXPORT_INPLACE_TEXTURES", false, None, super::Job::Placement, "not measured yet")
+        );
+        let ro_bar = &TABLE[Strategy::GpuReadOnlyInBar as usize];
+        assert_eq!(
+            (ro_bar.switch, ro_bar.on_by_default, ro_bar.class, ro_bar.job, ro_bar.measured),
+            ("VEXPORT_GPU_READ_ONLY_IN_BAR", false, Some(crate::memclass::Class::GpuReadOnly), super::Job::Placement, "not measured yet")
         );
     }
 

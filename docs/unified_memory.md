@@ -202,6 +202,29 @@ Ideas not built yet, from the measurements and the sources above:
   line). The ignored benchmark `settle_unlocked_benchmark` is a model of the lock only (no card): with a landing of
   2 ms and a fence wait every 4 ms, 2,000 submissions took 1.0 s on against 1.8 s off, 0.1 ms against 0.7 s of it
   at the lock.
+- GPU read-only title buffers in card memory the CPU maps, with one side. Built, off by default and not measured yet:
+  `VEXPORT_GPU_READ_ONLY_IN_BAR` (policy.rs `GpuReadOnlyInBar`, shadow.rs `ro_bar_for`). A big title buffer copy (one
+  that would get a side in the card's memory) has two sides today: a refresh copies what the title wrote into the CPU's
+  side in the PC's memory, notes the runs, and the submitting thread records a copy of each onto the card's side before
+  the submission (`card_before`), which the card then runs. With the switch, a new such copy of memory wholly GPU
+  read-only (`crate::memclass`) is one buffer in card memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR),
+  as the windows of `VEXPORT_WINDOWS_BAR_MB` are: the refresh copies title memory straight into it (one copy where
+  there were two, with a store fence after), and nothing is noted, recorded or copied on the card for it. It takes the
+  room a card side would (`VEXPORT_CARD_BUFFERS_MB`, the budget's line), `VEXPORT_GPU_READ_ONLY_IN_BAR_MB` caps it
+  (unset: no cap of its own), and where it cannot be made the copy has two sides as before.
+  - Why it holds: the console's shaders cannot write GPU read-only memory, so nothing of such a copy comes back
+    (`VEXPORT_GPU_READ_ONLY_NO_BACK`, which must be on when the copy is made; shader writes declared over it are left
+    out for its life, and no snapshot reads the mapping). Kept blocks of "upload once" are taken whole in it, not
+    compared (a compare reads the copy). What it gives up is what every copy with one side gives up (windows, small
+    title buffers): a refresh for the next submission writes the buffer that submissions still in the air read; the
+    title's CPU does not write what they read.
+  - Decided when a copy is made, so `VEXPORT_AB` switches only copies made after; the window line says, appended, how
+    many such copies are alive and made, how many were turned down, and the MB refreshes wrote straight into them.
+  - Expected: the GPU read-only part of the submitting thread's sends and the card's copies go (for big buffers; the
+    rest of the class is windows and small buffers, one side already), and the PC's memory of their CPU sides. The
+    refresh writes across the bus instead of into the PC's memory: about as fast with write-combining, but not
+    measured here, which is why it is off. The cost line's "into copies with a card side" against "without" (the
+    `ro` part, `VEXPORT_GPU_READ_ONLY_SEND_CHANGED`'s) says how much of the class's "up" it can reach.
 - One owner per page (as shadPS4): overlapping copies of the same bytes (windows inside windows) are copied once
   each today (`VEXPORT_WINDOW_SHARE` handles those that begin together).
 - A PC game's budget for the PC's memory in new-area bursts. Built since, off by default and not measured yet:
