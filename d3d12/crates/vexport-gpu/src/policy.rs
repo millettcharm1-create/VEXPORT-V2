@@ -141,6 +141,9 @@ pub(crate) enum Strategy {
     GuardAliasRuns,
     /// An asking that guards view memory holds the guards' lock once, from its look at the range to its changes.
     GuardOneHold,
+    /// While the card's own budget has room, host buffers the CPU only writes (texture staging, small upload
+    /// buffers, shared buffers of copies no CPU reads) go into card memory the CPU maps, not the PC's memory.
+    CardFirst,
 }
 
 /// One row of [`TABLE`].
@@ -159,7 +162,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 35] = [
+pub(crate) static TABLE: [Row; 36] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -475,6 +478,15 @@ pub(crate) static TABLE: [Row; 35] = [
         what: "with renderer port #6, an asking of view memory that finds blocks written and no hole to look at keeps the guards' lock (shared) from its look at the range to the end of its changes of protection, instead of letting it go and taking it again: one wait behind a thread that holds or waits to hold the lock alone where there were two; what it looked at cannot change between (watch.rs guard, guard_shared; asked at each asking, so VEXPORT_AB switches it by turns)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::CardFirst,
+        switch: "VEXPORT_CARD_FIRST",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "while the card's own budget has room (residency/budget.rs card_first_room: the card's use as QueryVideoMemoryInfo counts it, plus the new bytes, plus VEXPORT_CARD_FIRST_MARGIN_MB (512), under VEXPORT_CARD_FIRST_LINE percent of its budget (85; never past 4 under the textures' line)), host memory the CPU only writes is made in card memory the CPU maps (D3D12_HEAP_TYPE_GPU_UPLOAD, resizable BAR) instead of the PC's: blocks of texture staging (pool.rs staging: a pool of card blocks beside the PC's), blocks of small upload buffers (pool/small.rs: upload buffers of up to 4 MiB; upload memory is write-combined already, so the CPU's way of using it does not change), and shared buffers of host copies no CPU reads (memclass.rs card_first_shared_wanted, pool/small.rs card_first_shared): windows outside buffers (no shader is declared to write one, as VEXPORT_WINDOWS_BAR_MB already counts on) and title buffer copies wholly in GPU read-only memory while VEXPORT_GPU_READ_ONLY_NO_BACK is on and neither VEXPORT_GPU_READ_ONLY_SEND_CHANGED nor VEXPORT_GPU_READ_ONLY_UPLOAD_ONCE can be. What the CPU reads back (copies shaders write, compared and fetched on the CPU) stays the PC's. Once the card's use passes the line it is tight until it is 5 points under it again (looked at once a second, pool.rs room): no new card memory for these and no empty card block kept, so the blocks drain back as their pieces go and new pieces are the PC's; live buffers are not moved. Decided when a block or buffer is made, so VEXPORT_AB switches only those made after; the residency line counts the MB placed so, alive, and turned down",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -686,6 +698,16 @@ mod tests {
                 (switch, on, None, super::Job::Track, "not measured yet")
             );
         }
+    }
+
+    /// Card first changes where memory lies, not what is copied: off until a run says it pays.
+    #[test]
+    fn the_card_first_row() {
+        let row = &TABLE[Strategy::CardFirst as usize];
+        assert_eq!(
+            (row.switch, row.on_by_default, row.class, row.job, row.measured),
+            ("VEXPORT_CARD_FIRST", false, None, super::Job::Placement, "not measured yet")
+        );
     }
 
     /// Unset is the default; `0` is off; anything else is on.
