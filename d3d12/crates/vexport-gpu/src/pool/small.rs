@@ -307,6 +307,17 @@ fn block(device: &ID3D12Device, kind: usize) -> Option<ID3D12Heap> {
 /// destroys the buffer. `None`: too big, or the host refused.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'static Small, Piece)) -> Option<(ID3D12Resource, *mut u8, Piece)> {
+    place_in(device, small, size, gone).map(|(buffer, data, piece, _)| (buffer, data, piece))
+}
+
+/// [`place`], with the block the buffer lies in.
+#[cfg_attr(feature = "diagnostics", track_caller)]
+fn place_in(
+    device: &ID3D12Device,
+    small: &'static Small,
+    size: u64,
+    gone: fn(&'static Small, Piece),
+) -> Option<(ID3D12Resource, *mut u8, Piece, ID3D12Heap)> {
     let len = piece_len(size)?;
     let kind = small.kind;
     let (piece, heap, again) = small.pool().take(len, ALIGN, now(), || block(device, kind))?;
@@ -359,7 +370,7 @@ fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'sta
         crate::census::placed_at(&buffer, what, std::panic::Location::caller());
         crate::book::made(&buffer, || if kind == UPLOAD { "an upload buffer in a block" } else { "a shared buffer in a block" }.into());
     }
-    Some((buffer, data, piece))
+    Some((buffer, data, piece, heap))
 }
 
 /// A buffer of `size` bytes of `kind` ([`UPLOAD`], [`SHARED`]) placed in a
@@ -371,6 +382,18 @@ pub(crate) fn buffer(device: &ID3D12Device, kind: usize, size: u64) -> Option<(I
         return None;
     }
     place(device, &SMALL[kind], size, retired).map(|(buffer, data, _)| (buffer, data))
+}
+
+/// A shared buffer ([`SHARED`]) as [`buffer`] makes one, with the block it lies in and its offset there: for a
+/// window of title memory that later windows inside it may be placed over (`crate::shadow`'s
+/// `VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS`). Such a buffer placed over the piece takes no piece of its own: the piece is
+/// this buffer's, given back when it goes, so whoever places one over it keeps this buffer while that one lives.
+#[cfg_attr(feature = "diagnostics", track_caller)]
+pub(crate) fn shared_in_block(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8, ID3D12Heap, u64)> {
+    if !on() || piece_len(size).is_none() {
+        return None;
+    }
+    place_in(device, &SMALL[SHARED], size, retired).map(|(buffer, data, piece, heap)| (buffer, data, heap, piece.start))
 }
 
 /// Makes free what came back and lets go of empty blocks past `limit` (asked
