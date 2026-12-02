@@ -1719,8 +1719,12 @@ mod host {
                 mouse_delta(self.previous_cursor, position, (rect.right, rect.bottom));
             self.previous_cursor = cursor;
             if cursor.is_none() {
-                self.mouse = MouseState::default();
-                return None;
+                // The cursor is outside the window or the window lost focus: the mouse stays connected, still and
+                // with no button down. Reporting it gone ran the title's disconnect callback, and the title then
+                // wrote through a null pointer (sessions play-1202-015739 and -031413, the same address both
+                // times, right after "the mouse is free").
+                self.mouse.buttons = 0;
+                return Some(self.mouse);
             }
             self.mouse.position_x += dx;
             self.mouse.position_y += dy;

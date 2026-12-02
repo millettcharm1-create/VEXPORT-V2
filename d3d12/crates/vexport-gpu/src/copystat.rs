@@ -543,6 +543,20 @@ fn memory_map() -> bool {
     *ON.get_or_init(|| std::env::var_os("VEXPORT_MEMORY_MAP").is_none_or(|v| v != "0"))
 }
 
+/// With how many memory lines the map is walked once: every sixth by
+/// default (about every 3 minutes); `VEXPORT_MEMORY_MAP_EVERY=1` walks it
+/// with every line (about every 30 s), for runs that end before the sixth.
+fn memory_map_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VEXPORT_MEMORY_MAP_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(6)
+    })
+}
+
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
@@ -578,7 +592,7 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// shortcut: the walk takes about 0.6 s on a thread of its own, and a
 /// query of a region of gigabytes holds up other threads' memory calls
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
-/// sixth memory line only.
+/// sixth memory line only unless `VEXPORT_MEMORY_MAP_EVERY` says otherwise.
 fn log_memory_map() {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
@@ -756,12 +770,13 @@ fn log_memory() {
     // numbers above and the owners' below.
     crate::census::log();
     // What else holds memory: the map, on a thread of its own, with every
-    // sixth line (and with it what the view heap's slots keep alive, which
+    // sixth line or as `VEXPORT_MEMORY_MAP_EVERY` says (and with it what the view heap's slots keep alive, which
     // asks every slot); and what the shader table and the pipeline library
     // keep.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
+    let every = memory_map_every();
+    if LINES.fetch_add(1, Relaxed) % every == every - 1 && !WALKING.swap(true, Relaxed) {
         let walk = std::thread::Builder::new().name("vexport-memory-map".into()).spawn(|| {
             if memory_map() {
                 log_memory_map();
