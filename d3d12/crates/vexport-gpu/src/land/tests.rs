@@ -213,6 +213,118 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
     }
 }
 
+/// `VEXPORT_LAND_PAGE_TEST`: a piece put through a view of ours with the pages
+/// the card did not change left out leaves title memory and the CPU's side as
+/// the merge of every page does, and puts as many bytes; through the title's
+/// own address the switch changes nothing either.
+#[test]
+fn pages_left_out_as_the_same_land_what_every_page_lands() {
+    assert!(crate::safecopy::on());
+    const LEN: usize = 2 * BLOCK;
+    let (a, b) = (Title::new(LEN), Title::new(LEN));
+    let mut random = Random(321);
+    for round in 0..200usize {
+        let from = (random.next() % 6000) & !3;
+        let len = (random.next() % BLOCK).min(BLOCK - from).max(1);
+        let base: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
+        let mut now = base.clone();
+        // A few pages changed, the rest the same (as most fetched pages are).
+        for _ in 0..random.next() % 4 {
+            let at = random.next() % len;
+            let n = (random.next() % 600).min(len - at);
+            for x in &mut now[at..at + n] {
+                *x = random.next() as u8;
+            }
+        }
+        let mut there = base.clone();
+        for _ in 0..random.next() % 20 {
+            there[random.next() % len] ^= 0x5a;
+        }
+        let mut parts = vec![(0, len)];
+        if round % 3 == 0 && len > 64 {
+            let cut = random.next() % (len - 32);
+            parts = vec![(0, cut), (cut + 32, len)];
+        }
+        let beside = round % 2 == 0;
+        let mut out = Vec::new();
+        for (title, test) in [(&a, false), (&b, true)] {
+            // SAFETY: inside the view; the guard goes first.
+            unsafe {
+                crate::watch::writing(title.at, LEN);
+                std::ptr::copy_nonoverlapping(there.as_ptr(), (title.at + from) as *mut u8, len);
+            }
+            let mut held = base.clone();
+            let mut notes = Notes::default();
+            // SAFETY: vectors of `len` bytes.
+            let put = unsafe {
+                piece_with(title.at + from, now.as_ptr(), held.as_mut_ptr(), &parts, true, &mut notes, beside, test, std::ptr::null())
+            };
+            notes.flush();
+            out.push((put, held, title.bytes()[from..from + len].to_vec()));
+        }
+        assert!(out[0] == out[1], "round {round} (beside {beside}): the page test changed what landed");
+        // And what landed is what the card changed, in the parts.
+        let mut expect = there.clone();
+        for &(x, y) in &parts {
+            for i in x..y {
+                if now[i] != base[i] {
+                    expect[i] = now[i];
+                }
+            }
+        }
+        assert!(out[1].2 == expect, "round {round}");
+    }
+}
+
+/// `VEXPORT_FETCH_JOIN`: the joined copy commands carry every byte of every
+/// copy to the same place in the fetch's memory, and only copies that lie one
+/// behind the other in the same source and in the fetch's memory are joined.
+#[test]
+fn joined_fetches_move_the_same_bytes() {
+    let mut random = Random(17);
+    for _ in 0..500 {
+        let count = random.next() % 30;
+        let mut at = 0u64;
+        let mut copies: Vec<(usize, usize, usize, u64)> = Vec::new();
+        let mut lo = 0usize;
+        for _ in 0..count {
+            // Mostly the next piece of the same source, sometimes a gap, another source or nothing.
+            let key = if random.next() % 4 == 0 { random.next() % 3 } else { copies.last().map_or(0, |c| c.0) };
+            if random.next() % 3 == 0 {
+                lo += BLOCK;
+            }
+            let len = if random.next() % 10 == 0 { 0 } else { BLOCK >> (random.next() % 5) };
+            copies.push((key, lo, lo + len, at));
+            lo += len;
+            at += len as u64;
+            if random.next() % 8 == 0 {
+                at += 256;
+            }
+        }
+        let joined = joined_fetches(&copies);
+        // Byte by byte: (source, offset) -> place, for both.
+        let bytes = |runs: &[(usize, usize, u64, u64)]| {
+            let mut all = Vec::new();
+            for &(key, from, len, to) in runs {
+                all.extend((0..len as usize).step_by(1024).map(|k| (key, from + k, to + k as u64)));
+            }
+            all.sort_unstable();
+            all
+        };
+        let given: Vec<(usize, usize, u64, u64)> = copies.iter().map(|&(k, lo, hi, at)| (k, lo, (hi - lo) as u64, at)).collect();
+        let made: Vec<(usize, usize, u64, u64)> = joined.iter().map(|&(i, lo, len, at)| (copies[i].0, lo, len, at)).collect();
+        assert_eq!(bytes(&given), bytes(&made), "{copies:?}");
+        assert!(joined.len() <= copies.len());
+        // Two commands in a row are never joinable.
+        for w in made.windows(2) {
+            assert!(!(w[0].0 == w[1].0 && w[0].1 + w[0].2 as usize == w[1].1 && w[0].3 + w[0].2 == w[1].3), "{made:?}");
+        }
+    }
+    // Sixteen pieces of 64 KiB of one copy one behind the other: one command.
+    let run: Vec<(usize, usize, usize, u64)> = (0..16).map(|i| (7, i * BLOCK, (i + 1) * BLOCK, (i * BLOCK) as u64)).collect();
+    assert_eq!(joined_fetches(&run), vec![(0, 0, (16 * BLOCK) as u64, 0)]);
+}
+
 /// A piece whose title memory is away only while the runtime changes a
 /// mapping lands when that is done; where it stays away the copy's CPU side
 /// takes the card's bytes (`take`) or not.

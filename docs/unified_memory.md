@@ -225,6 +225,25 @@ Ideas not built yet, from the measurements and the sources above:
     refresh writes across the bus instead of into the PC's memory: about as fast with write-combining, but not
     measured here, which is why it is off. The cost line's "into copies with a card side" against "without" (the
     `ro` part, `VEXPORT_GPU_READ_ONLY_SEND_CHANGED`'s) says how much of the class's "up" it can reach.
+- The copy-back's own cost: in gameplay (2026-12-01) the relay was 9.0 ms a frame landing 1.6 MB, of 13.5 MB fetched in
+  ~360 pieces (GPU read-only 5.6 MB, write-combined 7.9), and merging them took 2.1 + 2.6 ms of the landing threads.
+  Built, not measured in a run yet (`host/waits.rs`, `land.rs`):
+  - `VEXPORT_LAND_PAGE_TEST` (policy.rs `LandPageTest`, on): a piece landed through a view of ours compared every 4 KiB
+    page cell by cell (8 bytes at a time) for the notes and then merged it, though about nine fetched bytes in ten
+    are the ones the CPU's side holds. Now each page is first compared 32 bytes at a time and left out if it is the
+    same; what lands, the CPU's side and the notes are the same either way (`land/tests.rs`
+    `pages_left_out_as_the_same_land_what_every_page_lands`). The landing line counts the pages left out.
+  - `VEXPORT_FETCH_JOIN` (policy.rs `FetchJoin`, on): the fetch recorded one `CopyBufferRegion` a piece; pieces one
+    behind the other in the same copy and in the fetch's memory (64 KiB pieces of a long changed run) now go in one
+    command (`land.rs` `joined_fetches`). The landing line counts pieces and commands.
+  - `VEXPORT_WRITTEN_EARLY` (policy.rs `WrittenEarly`, off): a submission that reads title memory flights may write
+    (`VEXPORT_RELAY=2`), a memory value and the steps done on the card look at the line's written ranges, which kept
+    all a landing flight declared until its whole landing was done. Once the relay knows which pieces of copies in the
+    card's memory it fetches (the compare's flags, after the card ran the flights), it lets go of the rest of what
+    those flights declared in such copies (`waits::narrow`; copies in the PC's memory, textures read back and flights
+    still on the card stay), and the waits look again: a read of memory a flight was declared to write but did not
+    change goes on during the fetch and merge, not after. It rests on the compare's flags as the copy-back does; off
+    until a run shows it pays. The settles' line says how often it narrowed and how many MB it let go.
 - One owner per page (as shadPS4): overlapping copies of the same bytes (windows inside windows) are copied once
   each today (`VEXPORT_WINDOW_SHARE` handles those that begin together).
 - A PC game's budget for the PC's memory in new-area bursts. Built since, off by default and not measured yet:

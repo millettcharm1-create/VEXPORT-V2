@@ -99,6 +99,152 @@ impl Line {
     }
 }
 
+/// `ranges` (address, end) less what lies in `away`: in order, joined.
+pub(super) fn subtract(ranges: &[(usize, usize)], away: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let (mut ranges, mut away) = (ranges.to_vec(), away.to_vec());
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, ranges.drain(..));
+    ranges = joined;
+    let mut gone = Vec::new();
+    join_ranges(&mut gone, away.drain(..));
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut i = 0;
+    for (mut from, to) in ranges {
+        // (Both in order: what lies wholly before this range is passed for good.)
+        while i < gone.len() && gone[i].1 <= from {
+            i += 1;
+        }
+        let mut j = i;
+        while from < to {
+            match gone.get(j) {
+                Some(&(a, b)) if a < to => {
+                    if a > from {
+                        out.push((from, a));
+                    }
+                    from = from.max(b);
+                    j += 1;
+                }
+                _ => {
+                    out.push((from, to));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`crate::policy::Strategy::WrittenEarly`]: the title memory flights may write, once the thread
+/// that lands flights knows which pieces of copies in the card's memory it fetches for those it lands:
+/// what the flights still in the line may write (`in_line`), what the landing flights may write that
+/// stays whole (`kept`: copies in the PC's memory, textures read back, what of copies in the card's
+/// memory no plan of theirs takes), and the pieces fetched (`fetched`). In order, joined.
+pub(super) fn narrowed(
+    in_line: impl IntoIterator<Item = (usize, usize)>,
+    kept: &[(usize, usize)],
+    fetched: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut written = Vec::new();
+    join_ranges(
+        &mut written,
+        in_line
+            .into_iter()
+            .chain(kept.iter().copied())
+            .chain(fetched.iter().copied()),
+    );
+    written
+}
+
+/// [`crate::policy::Strategy::WrittenEarly`]: of the declared writes of `flights`, which are being
+/// landed, what stays in the line's written ranges whatever their fetch brings ([`narrow`]): their
+/// textures read back, their copies in the PC's memory, and of copies in the card's memory what no
+/// range of `plans` (theirs) compares or fetches whole. A plan's range that `crate::picked` only
+/// looks at is not landed, so it takes nothing away.
+pub(super) fn kept_landing(flights: &[&Flight], plans: &[(&CardPlan, u64)]) -> Vec<(usize, usize)> {
+    // By copy: what their plans take, cut to the copy.
+    let mut taken: std::collections::HashMap<usize, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    for r in plans
+        .iter()
+        .flat_map(|p| p.0.ranges.iter())
+        .filter(|r| !r.picked)
+    {
+        let (start, len) = r.shadow.span();
+        let (start, end) = (start as usize, (start + len) as usize);
+        taken
+            .entry(std::sync::Arc::as_ptr(&r.shadow) as usize)
+            .or_default()
+            .push((r.declared.0.max(start), r.declared.1.min(end)));
+    }
+    let mut kept = Vec::new();
+    for flight in flights {
+        kept.extend(flight.texture_back_ranges.iter().copied());
+        for (shadow, ranges) in &flight.back {
+            match taken.get(&(std::sync::Arc::as_ptr(shadow) as usize)) {
+                Some(taken) if shadow.carded() => kept.extend(subtract(ranges, taken)),
+                _ => kept.extend(ranges.iter().copied()),
+            }
+        }
+    }
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, kept);
+    joined
+}
+
+/// Bytes in `ranges` (in order, joined).
+fn bytes(ranges: &[(usize, usize)]) -> u64 {
+    ranges.iter().map(|r| (r.1 - r.0) as u64).sum()
+}
+
+/// Since the last frame-rate line ([`crate::policy::Strategy::WrittenEarly`]): landings that
+/// narrowed the line's written ranges, and the bytes they let go of.
+static NARROWED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`crate::policy::Strategy::WrittenEarly`], on the thread that lands flights, before it fetches:
+/// the line's written ranges become [`narrowed`] of the flights in the line now, `kept` and
+/// `fetched`, and whoever waits for landings looks again.
+pub(super) fn narrow(kept: &[(usize, usize)], fetched: &[(usize, usize)]) {
+    {
+        let mut line = line();
+        let in_line: Vec<(usize, usize)> = line
+            .line
+            .iter()
+            .filter_map(|item| match item {
+                Late::Run(flight) => Some(flight),
+                _ => None,
+            })
+            .flat_map(|flight| {
+                flight
+                    .back
+                    .iter()
+                    .flat_map(|(_, r)| r.iter().copied())
+                    .chain(flight.texture_back_ranges.iter().copied())
+            })
+            .collect();
+        // Never wider than before (a piece fetched whole reaches past what was declared): only what
+        // the landing flights declared and will not land goes.
+        let gone = subtract(&line.written, &narrowed(in_line, kept, fetched));
+        if gone.is_empty() {
+            return;
+        }
+        line.written = subtract(&line.written, &gone);
+        NARROWED[0].fetch_add(1, Ordering::Relaxed);
+        NARROWED[1].fetch_add(bytes(&gone), Ordering::Relaxed);
+    }
+    LINE_LANDED.notify_all();
+}
+
+/// Appended to the line of the settles' waits ([`crate::policy::Strategy::WrittenEarly`]).
+#[cfg(feature = "diagnostics")]
+fn narrow_text(frames: f64) -> String {
+    let [n, b] = [0, 1].map(|i| NARROWED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    format!(
+        "; landings that narrowed what flights may write before they fetched (VEXPORT_WRITTEN_EARLY={}): {n:.2} a frame, {:.1} MB let go",
+        u8::from(crate::policy::on(crate::policy::Strategy::WrittenEarly)),
+        b / (1 << 20) as f64,
+    )
+}
+
 /// The submission lock, for a holder of `kind`. In diagnostics builds: a wait of the submitting
 /// thread is counted by who held the lock when it began.
 pub(super) fn lock(submitted: &Mutex<u64>, kind: usize) -> std::sync::MutexGuard<'_, u64> {
@@ -435,11 +581,12 @@ pub(super) fn wait_text(frames: f64) -> String {
         ));
     }
     if text.is_empty() {
-        return String::new();
+        return narrow_text(frames);
     }
     format!(
-        "; with the relay, the waits for landings per frame: {}",
-        text.join("; ")
+        "; with the relay, the waits for landings per frame: {}{}",
+        text.join("; "),
+        narrow_text(frames)
     )
 }
 
@@ -518,6 +665,102 @@ mod tests {
         assert_eq!(settle_kind(WHY_VALUE), SETTLE_VALUE);
         assert_eq!(settle_kind(WHY_SYNC), SETTLE_SYNC);
         assert_eq!(settle_kind(WHY_MOST), SETTLE_OTHER);
+    }
+
+    /// Ranges less others: every byte of the first not in the second, and no other, in order and
+    /// joined, whatever order and overlaps either comes in.
+    #[test]
+    fn subtract_keeps_every_byte_not_taken_away() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize % n
+        };
+        for _ in 0..2000 {
+            let make = |next: &mut dyn FnMut(usize) -> usize| -> Vec<(usize, usize)> {
+                (0..next(8))
+                    .map(|_| {
+                        let a = next(200);
+                        (a, a + next(40))
+                    })
+                    .collect()
+            };
+            let (ranges, away) = (make(&mut next), make(&mut next));
+            let out = subtract(&ranges, &away);
+            let inside = |all: &[(usize, usize)], x: usize| all.iter().any(|&(a, b)| a <= x && x < b);
+            for x in 0..260 {
+                assert_eq!(
+                    inside(&out, x),
+                    inside(&ranges, x) && !inside(&away, x),
+                    "{x}: {ranges:?} less {away:?} gave {out:?}"
+                );
+            }
+            assert!(out.iter().all(|r| r.0 < r.1));
+            assert!(out.windows(2).all(|w| w[0].1 < w[1].0), "in order, apart: {out:?}");
+        }
+        assert_eq!(subtract(&[(0, 100)], &[]), vec![(0, 100)]);
+        assert_eq!(subtract(&[(0, 100)], &[(0, 100)]), Vec::<(usize, usize)>::new());
+        assert_eq!(subtract(&[(0, 100)], &[(10, 20), (30, 40)]), vec![(0, 10), (20, 30), (40, 100)]);
+        assert_eq!(subtract(&[(0, 10), (20, 30)], &[(5, 25)]), vec![(0, 5), (25, 30)]);
+    }
+
+    /// What flights may write, narrowed: the flights still in the line and what stays whole of
+    /// those landing keep all they declared, the landing flights' copies in the card's memory only
+    /// the pieces fetched; and the line's ranges never grow by it (`narrow` takes what goes away
+    /// from what was there).
+    #[test]
+    fn narrowed_keeps_the_line_and_the_fetched_pieces() {
+        let in_line = vec![(0x1000, 0x2000), (0x9000, 0x9100)];
+        // The landing flights declared 0x10000..0x50000 in a copy in the card's memory and
+        // 0x60000..0x61000 in one in the PC's memory; their plan takes the first.
+        let declared = [(0x10000usize, 0x50000usize)];
+        let kept = {
+            let mut kept = subtract(&declared, &[(0x10000, 0x50000)]);
+            kept.push((0x60000, 0x61000));
+            kept
+        };
+        // Two pieces of 64 KiB fetched, one reaching past what was declared.
+        let fetched = [(0x20000, 0x30000), (0x40000, 0x50000), (0x50000, 0x58000)];
+        let n = narrowed(in_line.iter().copied(), &kept, &fetched);
+        assert_eq!(
+            n,
+            vec![
+                (0x1000, 0x2000),
+                (0x9000, 0x9100),
+                (0x20000, 0x30000),
+                (0x40000, 0x58000),
+                (0x60000, 0x61000)
+            ]
+        );
+        // As `narrow` does it, against what the line held.
+        let mut was = Vec::new();
+        join_ranges(
+            &mut was,
+            in_line
+                .iter()
+                .copied()
+                .chain(declared)
+                .chain([(0x60000, 0x61000)]),
+        );
+        let gone = subtract(&was, &n);
+        assert_eq!(gone, vec![(0x10000, 0x20000), (0x30000, 0x40000)]);
+        let now = subtract(&was, &gone);
+        assert_eq!(
+            now,
+            vec![
+                (0x1000, 0x2000),
+                (0x9000, 0x9100),
+                (0x20000, 0x30000),
+                (0x40000, 0x50000),
+                (0x60000, 0x61000)
+            ]
+        );
+        assert!(bytes(&now) < bytes(&was));
+        // Nothing fetched: only the declared writes to the card's copies go.
+        let none = subtract(&was, &subtract(&was, &narrowed(in_line.iter().copied(), &kept, &[])));
+        assert_eq!(none, vec![(0x1000, 0x2000), (0x9000, 0x9100), (0x60000, 0x61000)]);
     }
 
     /// A ticket counts in everything put in the line before it, being landed or not, and nothing put
