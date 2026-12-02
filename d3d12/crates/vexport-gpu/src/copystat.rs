@@ -903,6 +903,9 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    // Title memory the card reads where it lies against what is still copied (`VEXPORT_TITLE_ONE_COPY`,
+    // inplace/one_copy.rs): said with or without the switch, so a run off gives the bytes to compare.
+    tracing::info!("memory, {}", crate::inplace::one_copy_line());
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VEXPORT_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()

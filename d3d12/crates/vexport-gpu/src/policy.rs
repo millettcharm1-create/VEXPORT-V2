@@ -141,6 +141,10 @@ pub(crate) enum Strategy {
     GuardAliasRuns,
     /// An asking that guards view memory holds the guards' lock once, from its look at the range to its changes.
     GuardOneHold,
+    /// The title's physical-page sections are made committed, and GPU read-only title memory in one run of one is
+    /// read by the card where it lies, through a heap opened on the section: one copy, not a title copy and a host
+    /// copy.
+    TitleOneCopy,
 }
 
 /// One row of [`TABLE`].
@@ -159,7 +163,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 35] = [
+pub(crate) static TABLE: [Row; 36] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -475,6 +479,15 @@ pub(crate) static TABLE: [Row; 35] = [
         what: "with renderer port #6, an asking of view memory that finds blocks written and no hole to look at keeps the guards' lock (shared) from its look at the range to the end of its changes of protection, instead of letting it go and taking it again: one wait behind a thread that holds or waits to hold the lock alone where there were two; what it looked at cannot change between (watch.rs guard, guard_shared; asked at each asking, so VEXPORT_AB switches it by turns)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::TitleOneCopy,
+        switch: "VEXPORT_TITLE_ONE_COPY",
+        class: Some(Class::GpuReadOnly),
+        job: Job::Placement,
+        on_by_default: false,
+        what: "the title's physical-page sections (xmem.rs XMemAllocatePhysicalPages, whole_sections) are made with SEC_COMMIT on Windows too (the whole section charged to the commit limit when made, RAM only when touched; reserved as before where the charge is refused), so the card can open one as a heap (OpenExistingHeapFromFileMapping: the heap is the section, it locks nothing). A new window or title buffer copy wholly GPU read-only (crate::memclass) that is one run of a view of such a section is then a buffer placed at the view's offset in the section's heap (inplace/one_copy.rs one_copy_for; inplace.rs place_in_pool): no host copy, no refresh, no guard, no copy-back; the title's CPU writes are in what the card reads at its next submission, as on the console. Only with VEXPORT_GPU_READ_ONLY_NO_BACK on (shader writes over such memory are never copied back); the big title buffers that get a side in the card's memory only with the switch at 2 (they are then read across the bus at every use); everything else is copied as before (private memory, scattered pages, other classes). Remaps and frees let it go as the page pool's placements are let go (inplace.rs title_memory_freeing). The sections' kind is decided once at the start (ever_on); which copies are placed is decided when each is made, so VEXPORT_AB switches only copies made after. The one-copy line (with the memory lines in diagnostics builds; with the in-place line every 10 s otherwise) gives MB served in place against MB still copied",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -686,6 +699,16 @@ mod tests {
                 (switch, on, None, super::Job::Track, "not measured yet")
             );
         }
+    }
+
+    /// One copy of the title's GPU read-only memory: off until a run says.
+    #[test]
+    fn the_one_copy_row() {
+        let row = &TABLE[Strategy::TitleOneCopy as usize];
+        assert_eq!(
+            (row.switch, row.on_by_default, row.class, row.job, row.measured),
+            ("VEXPORT_TITLE_ONE_COPY", false, Some(crate::memclass::Class::GpuReadOnly), super::Job::Placement, "not measured yet")
+        );
     }
 
     /// Unset is the default; `0` is off; anything else is on.

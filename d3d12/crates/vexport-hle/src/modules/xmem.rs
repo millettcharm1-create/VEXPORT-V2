@@ -413,6 +413,10 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Made with `SEC_COMMIT` ([`whole_sections`]): every page is committed
+    /// already, and no view of it is committed again (the bits above are
+    /// still set, as "shown or written once").
+    whole: bool,
 }
 
 impl Section {
@@ -452,7 +456,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !self.whole && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
             for p in page..page + run {
@@ -480,7 +484,7 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if !self.whole && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
         for p in pages {
@@ -729,6 +733,46 @@ thread_local! {
     static TEST_SECTION_PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether physical-page sections are made with `SEC_COMMIT`: always under
+/// Wine (below), and on Windows with `VEXPORT_TITLE_ONE_COPY`
+/// (`vexport_gpu`'s policy.rs `TitleOneCopy`), so that the GPU side can open
+/// a section as a host heap (`OpenExistingHeapFromFileMapping` refuses a
+/// `SEC_RESERVE` one, inplace.rs) and read the title's GPU read-only memory
+/// where it lies instead of keeping a host copy of it.
+///
+/// What it costs: `SEC_COMMIT` of a pagefile-backed section takes the commit
+/// charge of the whole section when it is made (the title asks for 6.1 GiB
+/// of pages at once), but no RAM: a page takes RAM when it is first touched,
+/// as a committed private page does. So "private"/commit in the memory line
+/// rises by what the title asked for and never mapped (not measured yet), and
+/// the PC's commit limit (RAM + pagefile) must hold it; where it does not, a
+/// section is made reserved as before ([`note_whole_refused`]).
+fn whole_sections() -> bool {
+    static WHOLE: LazyLock<bool> = LazyLock::new(|| {
+        let on = on_wine() || vexport_gpu::title_one_copy_sections();
+        if on && !on_wine() {
+            tracing::info!(
+                "physical pages: sections made committed (SEC_COMMIT, VEXPORT_TITLE_ONE_COPY): their whole size is charged                  to the commit limit when made, RAM only when touched"
+            );
+        }
+        on
+    });
+    *WHOLE
+}
+
+/// A section [`whole_sections`] wanted committed was refused: said a few
+/// times, and the section is made reserved.
+fn note_whole_refused(size: usize, error: std::io::Error) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::warn!(
+            size,
+            %error,
+            "VEXPORT_TITLE_ONE_COPY: a section of physical pages could not be made committed (commit limit?): reserved              instead, its memory is copied as before"
+        );
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -752,21 +796,34 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     for first in (0..n).step_by(per) {
         let here = per.min(n - first);
         let size = here * PAGE;
-        // SAFETY: plain section creation.
-        let handle = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                // Under Wine a committed section is a sparse file, free until
-                // touched, and committing a reserved one page by page costs a
-                // wineserver request each that scans every range committed so
-                // far: commit it whole there.
-                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
+        let make = |kind: u32| {
+            // SAFETY: plain section creation.
+            unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | kind,
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            }
         };
+        // Under Wine a committed section is a sparse file, free until
+        // touched, and committing a reserved one page by page costs a
+        // wineserver request each that scans every range committed so far:
+        // commit it whole there. With `VEXPORT_TITLE_ONE_COPY` too
+        // ([`whole_sections`]), so the GPU side can open it as a heap.
+        let mut whole = whole_sections();
+        let mut handle = make(if whole { SEC_COMMIT } else { SEC_RESERVE });
+        if handle.is_null() && whole && !on_wine() {
+            // The whole charge refused (error 1450 at the commit limit: the
+            // title asks for 6.1 GiB at once): reserved, as without the
+            // switch; this section is copied as before.
+            whole = false;
+            note_whole_refused(size, std::io::Error::last_os_error());
+            handle = make(SEC_RESERVE);
+        }
         if handle.is_null() {
             // (Read before the sections made so far close, with `sections`.)
             let error = std::io::Error::last_os_error();
@@ -780,6 +837,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             pages: here,
             window: std::sync::OnceLock::new(),
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            whole,
         }));
     }
     tracing::debug!(
@@ -791,7 +849,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     for section in &sections {
-        vexport_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, on_wine());
+        vexport_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, section.whole);
     }
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -860,7 +918,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.whole && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }

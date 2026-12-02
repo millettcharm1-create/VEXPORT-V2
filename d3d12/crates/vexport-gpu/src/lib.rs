@@ -159,8 +159,15 @@ pub fn switched(switch: &str) -> Option<bool> {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
+/// Whether `xmem` makes the title's physical-page sections committed so they can be opened as heaps
+/// (`VEXPORT_TITLE_ONE_COPY`, policy.rs `TitleOneCopy`): on by its variable or switched by `VEXPORT_AB` at some time
+/// in the run, since a section's kind is decided once, when it is made.
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub fn title_one_copy_sections() -> bool {
+    policy::ever_on(policy::Strategy::TitleOneCopy)
+}
+#[cfg(windows)]
+pub use inplace::{title_memory_freeing,title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use memclass::{Class as MemoryClass, title_memory_class};
 #[cfg(windows)]

@@ -411,6 +411,35 @@ Ideas not built yet, from the measurements and the sources above:
     askings that kept their hold; the stay line says which rule left blocks open and the stays cut by the bound. To
     measure: `VEXPORT_AB=10,VEXPORT_GUARD_STAY_FRAMES` (or `VEXPORT_GUARD_ALIAS_RUNS`, `VEXPORT_GUARD_ONE_HOLD`) and
     the asking line's "waiting for the guards" and "changing protections" per phase.
+- One copy of the title's GPU read-only memory, for the PC's RAM (the game reaches 29-30 GB private and runs the
+  32 GB test PC out of memory: the title's own memory plus host copies of it, card buffers ~1.1 GB, shared buffers
+  ~1.4 GB, windows ~2.7 GB). Built, off by default and not measured yet: `VEXPORT_TITLE_ONE_COPY` (policy.rs
+  `TitleOneCopy`, `inplace/one_copy.rs`). Emulators keep one copy by mapping (yuzu's fastmem maps guest memory at a
+  fixed offset; shadPS4 moves to GPU memory mapped at the guest's address, `VK_EXT_map_memory_placed`, Vulkan only).
+  D3D12's way is `OpenExistingHeapFromFileMapping`, which inplace.rs measured: it opens a `SEC_COMMIT` section as a
+  heap that is the section's pages (not a view: the title stays free to unmap and remap), locking nothing, and
+  refuses the `SEC_RESERVE` sections xmem made on Windows.
+  - xmem (`whole_sections`) makes the physical-page sections `SEC_COMMIT` with the switch, as it does under Wine. That
+    charges each section's whole size to the commit limit when it is made (the title asks for 6.1 GiB at once) but
+    takes RAM only for pages touched, as committed private memory does. A section whose charge is refused is made
+    `SEC_RESERVE` as before (a warning says so) and its memory is copied as before. Views of such a section are not
+    committed again (`Section::whole`).
+  - A new window or title buffer copy wholly GPU read-only (`crate::memclass`) that is one run of a view of such a
+    section is a buffer placed at the view's offset in the section's heap (`inplace::place_in_pool`, the placement
+    `VEXPORT_INPLACE_PAGE_POOL` makes under Wine): no CPU side, no card side, no refresh, no guard, no copy-back.
+    Only with `VEXPORT_GPU_READ_ONLY_NO_BACK` on; the big title buffers that get a side in the card's memory only
+    with `VEXPORT_TITLE_ONE_COPY=2`. Everything else keeps the copy path: other classes, private memory, scattered
+    pages, a host refusal. inplace.rs's rules hold: the buffer is `ALLOW_CROSS_ADAPTER`, placed on a 64 KiB line of
+    the section (the rest is a bias), and nothing is tile-mapped into such a heap. Remaps, unmaps and frees let it go
+    (`inplace::title_memory_freeing`), and a placement that raced a remap is dropped.
+  - What it trades: the card reads such memory across PCIe at every use, where a copy in the card's memory is read
+    at the card's speed. Renderer ports 1 and 5, which read all title buffers so, were 6.4 fps against 20.4; GPU
+    read-only memory alone is not measured. A CPU write lands in what a submission still in the air reads (as for
+    every copy with one side).
+  - Counted on a line of the memory lines (diagnostics builds; with the in-place line every 10 s otherwise), with the
+    switch or without: MB served in place now against MB of host copies alive, what it placed (windows, buffers)
+    and what it turned down by why. To measure: private MB and the frame time with and without; how much of the
+    GPU read-only class is runs of committed sections is what the line's "not one run" says.
 
 ## The audit of 2026-12-01 (issue #1 of this repository)
 
@@ -519,6 +548,7 @@ Switches the audit found documented only in code comments:
 | `VEXPORT_INPLACE_MB` | the most title memory in place at once | 4096 |
 | `VEXPORT_INPLACE_TEXTURES` | with `VEXPORT_INPLACE`, linear single-level 2D textures in place (a strategy row: policy.rs `InPlaceTextures`) | off |
 | `VEXPORT_INPLACE_PAGE_POOL` | with `VEXPORT_INPLACE`, view memory of a committed page pool section (Wine) in place (policy.rs `InplacePagePool`) | off |
+| `VEXPORT_TITLE_ONE_COPY` | physical-page sections made `SEC_COMMIT`; GPU read-only copies of their runs read in place (1; 2 also big card buffers; policy.rs `TitleOneCopy`) | off |
 | `VEXPORT_UMA_COHERENT` | on an integrated GPU with cache-coherent UMA, the F1 menu and stats panel skip their staging copy (policy.rs `UmaCoherent`) | off |
 | `VEXPORT_INPLACE_PROBE` | test the host's support for placed memory at the start | off |
 | `VEXPORT_LATE_WAIT` | lists wait for what they read as late as possible (0, 1, 2); not with `VEXPORT_INPLACE=2` | see host.rs `late_stage` |

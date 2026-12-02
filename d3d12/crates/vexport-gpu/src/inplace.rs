@@ -266,6 +266,9 @@ fn say() {
         s[8],
         s[9]
     );
+    if one_copy_on() {
+        tracing::info!("{}", one_copy_line());
+    }
     if crate::policy::ever_on(crate::policy::Strategy::InPlaceTextures) {
         let t: Vec<u64> = TEXTURES.iter().map(|s| s.load(Ordering::Relaxed)).collect();
         tracing::info!(
@@ -1863,7 +1866,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    if level() > 0 || one_copy_on() {
         say();
     }
     if probe_level() == 0 {
@@ -1911,6 +1914,10 @@ pub(crate) fn tick() {
 
 #[cfg(test)]
 mod texture_tests;
+
+/// One copy of the title's GPU read-only memory, through its committed sections (`VEXPORT_TITLE_ONE_COPY`).
+mod one_copy;
+pub(crate) use one_copy::{line as one_copy_line, on as one_copy_on, one_copy_for};
 
 #[cfg(test)]
 pub(crate) mod tests {
