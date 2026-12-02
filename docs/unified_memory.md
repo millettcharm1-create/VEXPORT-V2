@@ -245,7 +245,24 @@ Ideas not built yet, from the measurements and the sources above:
     change goes on during the fetch and merge, not after. It rests on the compare's flags as the copy-back does; off
     until a run shows it pays. The settles' line says how often it narrowed and how many MB it let go.
 - One owner per page (as shadPS4): overlapping copies of the same bytes (windows inside windows) are copied once
-  each today (`VEXPORT_WINDOW_SHARE` handles those that begin together).
+  each today (`VEXPORT_WINDOW_SHARE` handles those that begin together). For GPU read-only memory, built since, off
+  by default and not measured yet: `VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS` (policy.rs `GpuReadOnlyWindowAlias`,
+  `shadow/ro_windows.rs`). Windows made with it on are placed in heaps of ours (a block of shared buffers, or a
+  heap of their own in card memory the CPU maps); a new window wholly GPU read-only that lies inside one of them
+  is a buffer placed over that window's memory at its offset, not a copy. Its views are those of a window of its
+  own; its refreshes, the asks whether they copy anything and the guards' hints are the larger window's, so bytes
+  the larger window took since the title wrote them are not taken again, and it takes no memory. Shader writes
+  declared over it are left out (made only with `VEXPORT_GPU_READ_ONLY_NO_BACK` on); the larger window lives while
+  one placed over it does. Only windows made later than the larger one, and only one-sided ones (not
+  `VEXPORT_CARD_WINDOWS_MB`). Checked on the card (RTX 5070 Ti, `on_the_card_a_placed_window_reads_what_the_larger_window_holds`):
+  the placed buffer reads what the larger window's refresh wrote, in both kinds of memory. The window line counts
+  them, their MB, those with no larger window and the MB their refreshes took.
+- GPU read-only windows in card memory the CPU maps past the usual line. Built, off, not measured yet:
+  `VEXPORT_GPU_READ_ONLY_WINDOWS_BAR` (policy.rs `GpuReadOnlyWindowsInBar`). `VEXPORT_WINDOWS_BAR_MB` puts windows in
+  such memory only up to 80 hundredths of the card's budget while the PC is not short of memory (the line under
+  pressure, `VEXPORT_WINDOWS_BAR_LINE`, only while it is); with the card at 82-86 % new windows were the PC's. With
+  the switch a new window wholly GPU read-only takes the line under pressure at all times (within the same MB cap):
+  no shader writes it, so nothing reads the mapping, and the PC's memory is spared. The refresh costs the same.
 - A PC game's budget for the PC's memory in new-area bursts. Built since, off by default and not measured yet:
   `VEXPORT_PC_BUDGET` (policy.rs `PcBudget`, `residency/budget.rs`). Driving into a new area (session
   play-1130-232126) committed memory grew 3.5 GB in ~20 s: host copies of new title memory (mostly windows, ~1.1 GB),
@@ -466,6 +483,8 @@ Switches the audit found documented only in code comments:
 | `VEXPORT_SCRATCH_CARD` | list scratch in card memory the CPU maps (1 on, 0 off; unset: with a separate card and a budget of 9 GiB or more) | auto |
 | `VEXPORT_WINDOWS_BAR_MB` | the most title memory windows in card memory the CPU maps | 0; the launcher gives 3072 on PCs under 48 GB |
 | `VEXPORT_WINDOWS_BAR_LINE` | how full the card may be (percent of its budget) before windows stop going into BAR memory while the PC is short | 86 |
+| `VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS` | a new GPU read-only window inside a window made earlier is a buffer placed over its memory, refreshed as it | off |
+| `VEXPORT_GPU_READ_ONLY_WINDOWS_BAR` | GPU read-only windows take the windows' BAR line under pressure at all times | off |
 | `VEXPORT_SEND_BAR` | sends to copies on the card through BAR memory | off (measured a loss) |
 
 ## Sources

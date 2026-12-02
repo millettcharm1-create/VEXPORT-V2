@@ -319,6 +319,7 @@ impl CopiedState {
 pub(crate) mod elide;
 #[cfg(test)]
 mod ro_bar_tests;
+mod ro_windows;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -406,6 +407,14 @@ pub(crate) struct Shadow {
     /// one buffer lies in card memory the CPU maps ([`ro_bar_for`]): `data` is that mapping, only ever written, and
     /// there is no CPU side. Shader writes declared over it are left out ([`Shadow::gpu_writes`]).
     ro_bar: bool,
+    /// With `crate::policy::Strategy::GpuReadOnlyWindowAlias`: a window wholly in GPU read-only memory that is no copy
+    /// of its own. Its buffer is placed over the memory of this larger window, which holds it, at its offset there
+    /// (`data` points into that window's mapping): refreshes and the asks about them are the larger window's
+    /// ([`ro_windows`]); shader writes declared over it are left out. Held for as long as this copy lives.
+    alias: Option<Arc<Shadow>>,
+    /// Of a window made with `crate::policy::Strategy::GpuReadOnlyWindowAlias` on: the heap of ours `buffer` is placed
+    /// in and where it begins there, so that windows inside it may be placed over it ([`ro_windows`]).
+    heap: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -822,6 +831,10 @@ pub(crate) fn window_line() {
     let ro = ro_bar_text();
     if !ro.is_empty() {
         tracing::info!("{ro}");
+    }
+    let windows = ro_windows::text();
+    if !windows.is_empty() {
+        tracing::info!("{windows}");
     }
     let n = |i: usize| WINDOWS_MADE[i].load(Ordering::Relaxed);
     let full = [0, 1].map(|i| CARD_FULL[i].load(Ordering::Relaxed));
@@ -1380,31 +1393,50 @@ mod mapped_line_tests {
     }
 }
 
-/// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
-/// to be there ([`window_mapped_most`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+/// A buffer for the window `[start, start + size)` in card memory the CPU maps, if it is to be there
+/// ([`window_mapped_most`]); with `crate::policy::Strategy::GpuReadOnlyWindowAlias` on, placed in a heap of its own,
+/// which comes with it ([`ro_windows`]). A window wholly in GPU read-only memory may take the line of windows under
+/// pressure at all times (`crate::policy::Strategy::GpuReadOnlyWindowsInBar`, [`ro_windows::bar_line_wanted`]).
+#[allow(clippy::type_complexity)]
+fn window_mapped_for(start: u64, size: u64) -> Option<(ID3D12Resource, *mut u8, Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>)> {
     let most = window_mapped_most();
     // On an integrated GPU "card memory the CPU maps" is the PC's memory again (`crate::placement`).
     if most == 0 || !crate::placement::separate_card_memory() {
         return None;
     }
     let host = host()?;
-    let line = mapped_line_percent(crate::residency::pressured(), crate::resource::room_percent());
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * line
-    {
-        return None;
+    let pressured = crate::residency::pressured();
+    let read_only = !pressured && ro_windows::bar_line_wanted(start, size);
+    let room = crate::resource::room_percent();
+    let line = mapped_line_percent(pressured || read_only, room);
+    let mut beyond = false;
+    if let Some([budget, used, ..]) = host.video_memory() {
+        if used + size > budget / 100 * line {
+            if read_only {
+                ro_windows::bar_refused(size);
+            }
+            return None;
+        }
+        // Past the line other windows have now: there because it is GPU read-only.
+        beyond = read_only && used + size > budget / 100 * mapped_line_percent(false, room);
     }
-    if line > 80 {
+    if line > 80 && pressured {
         once_mapped_line(line);
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let made = host.mapped_card_buffer(size, true);
+    let made = if ro_windows::roots() && host.mapped_card_memory() {
+        crate::placement::mapped_heap_buffer(&host.device, size).map(|(buffer, data, heap)| (buffer, data, Some(heap)))
+    } else {
+        None
+    }
+    .or_else(|| host.mapped_card_buffer(size, true).map(|(buffer, data)| (buffer, data, None)));
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    } else if beyond {
+        ro_windows::bar_placed(size);
     }
     made
 }
@@ -4016,6 +4048,13 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
+        if self.alias.is_some() {
+            // Never counted with the copies (`ro_windows::alias_of`); the larger window goes with the last of its
+            // holders, after this buffer (declared before it).
+            self.elide_gone();
+            ro_windows::alias_gone(self.len);
+            return;
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         crate::memclass::copy_gone(self.class, self.len);
@@ -4536,9 +4575,11 @@ pub(crate) fn memory() -> [u64; 6] {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
+        // (A window placed over a larger one's memory takes none of its own: `ro_windows`.)
         let bytes: u64 = loose
             .values()
             .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+            .filter(|s| s.alias.is_none())
             .map(|s| s.len)
             .sum();
         (seen.len() as u64, bytes)
@@ -4587,6 +4628,9 @@ impl Shadow {
     /// Whether the memory behind the copy turned out not to be write-watched:
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
+        if let Some(root) = &self.alias {
+            return root.unwatched();
+        }
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
@@ -4594,6 +4638,9 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if let Some(root) = &self.alias {
+            return root.asked_ahead();
+        }
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
@@ -4603,6 +4650,10 @@ impl Shadow {
     /// (`crate::policy::Strategy::ReguardRuns`, `crate::host`'s `reguard`). Only a hint: what the refresh asks is
     /// decided by the asking, as always.
     pub(crate) fn guarded_part(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        if let Some(root) = &self.alias {
+            // (Its range lies inside the larger window's.)
+            return root.guarded_part(from.max(self.start as usize), to.min((self.start + self.len) as usize));
+        }
         if self.place.is_some() || self.watched.load(Ordering::Relaxed) != GUARDED {
             return None;
         }
@@ -4730,6 +4781,8 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             ro_bar: false,
+            alias: None,
+            heap: None,
             place: None,
             forward: std::sync::OnceLock::new(),
             forward_ready: std::sync::atomic::AtomicBool::new(false),
@@ -4784,7 +4837,9 @@ impl Shadow {
         crate::memclass::declared(address, len);
         // Wholly GPU read-only memory in card memory the CPU maps (`VEXPORT_GPU_READ_ONLY_IN_BAR`): the console's
         // shaders cannot write it, and the mapping is never read, so nothing of it is kept, compared or copied back.
-        if self.ro_bar {
+        // So a window wholly in GPU read-only memory placed over a larger one's (`VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS`,
+        // made only with `VEXPORT_GPU_READ_ONLY_NO_BACK` on): nothing of it is snapshot, compared or copied back.
+        if self.ro_bar || self.alias.is_some() {
             GPU_RO_DECLARED[0].fetch_add(len, Ordering::Relaxed);
             GPU_RO_DECLARED[1].fetch_add(len, Ordering::Relaxed);
             return;
@@ -4875,7 +4930,7 @@ impl Shadow {
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
         // (A copy in card memory the CPU maps of GPU read-only memory: its writes are left out, `Shadow::gpu_writes`.)
-        if self.place.is_some() || self.ro_bar {
+        if self.place.is_some() || self.ro_bar || self.alias.is_some() {
             return;
         }
         let range = (address, address + len);
@@ -5547,6 +5602,18 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        // Placed over a larger window's memory: its refresh is that window's, of the same bytes
+        // (`VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS`).
+        if let Some(root) = &self.alias {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let (from, to) = (address.max(start), (address + len).min(end));
+            if from >= to {
+                return 0;
+            }
+            let copied = root.update(from, to - from);
+            ro_windows::forwarded(copied);
+            return copied;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5605,6 +5672,9 @@ impl Shadow {
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return true;
+        }
+        if let Some(root) = &self.alias {
+            return root.nothing_new_by(from, to - from, quick);
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
@@ -8515,14 +8585,25 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(larger);
         }
     }
+    // Wholly GPU read-only and inside a window made earlier: a buffer placed over that window's memory, no copy of
+    // its own (`VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS`).
+    if let Some(shadow) = ro_windows::alias_in(&map, start, len) {
+        let shadow = Arc::new(shadow);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        drop(map);
+        elide::made(&shadow);
+        return Some(shadow);
+    }
     // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
+    if let Some((buffer, data, heap)) = window_mapped_for(start, len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        shadow.heap = heap.map(|heap| (heap, 0));
         window_made(1, len);
         let shadow = Arc::new(shadow);
         note(&shadow);
@@ -8531,7 +8612,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         elide::made(&shadow);
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    // In a block of shared buffers, which windows made later inside it may be placed over (`ro_windows`).
+    let placed = if ro_windows::roots() { host().and_then(|h| crate::pool::small::shared_in_block(&h.device, len)) } else { None };
+    let (buffer, data, heap) = match placed {
+        Some((buffer, data, heap, offset)) => (buffer, data, Some((heap, offset))),
+        None => {
+            let (buffer, data) = host()?.shared_buffer(len)?;
+            (buffer, data, None)
+        }
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -8568,6 +8657,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    // (Only a window of one side, whose buffer is the one placed: what windows inside it would be placed over.)
+    shadow.heap = if card.is_none() { heap } else { None };
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {

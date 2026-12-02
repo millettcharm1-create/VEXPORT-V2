@@ -118,6 +118,12 @@ pub(crate) enum Strategy {
     /// With the relay, once the pieces of copies in the card's memory to fetch are known, the memory flights may
     /// write no longer holds the rest of what the landing flights declared there, so a wait for a read of it ends.
     WrittenEarly,
+    /// A new window wholly in GPU read-only memory that lies inside a window already made is no copy of its own: a
+    /// buffer placed over that window's memory, whose refreshes are the larger window's.
+    GpuReadOnlyWindowAlias,
+    /// A new window wholly in GPU read-only memory goes into card memory the CPU maps up to the windows' line under
+    /// memory pressure, whether the PC is under pressure or not.
+    GpuReadOnlyWindowsInBar,
 }
 
 /// One row of [`TABLE`].
@@ -136,7 +142,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 27] = [
+pub(crate) static TABLE: [Row; 29] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -380,6 +386,24 @@ pub(crate) static TABLE: [Row; 27] = [
         what: "with the relay: as soon as the thread that lands flights knows which pieces of copies in the card's memory it fetches for the flights it lands (the compare's flags, after the card ran them), the title memory flights may write (the line's written ranges, which a submission that reads title memory waits on: VEXPORT_RELAY=2's waits for reads, memory values, the steps done on the card) keeps of those flights' declared writes to such copies only the pieces fetched; what they declared in copies in the PC's memory and in textures read back stays, as do the flights still on the card, and waiters look again at once. A read of title memory that a landing flight was declared to write but did not change goes on while the fetch and merge run, not after the whole landing (host/waits.rs narrowed; host.rs relay_land, relay_card_back; asked at each landing, so VEXPORT_AB switches it by turns; the waits line counts the narrowings and the MB let go). Off by default: it lets submissions be prepared earlier, resting on the compare's flags as the copy-back already does",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::GpuReadOnlyWindowAlias,
+        switch: "VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS",
+        class: Some(Class::GpuReadOnly),
+        job: Job::Up,
+        on_by_default: false,
+        what: "a new window of title memory outside buffers wholly in GPU read-only memory (crate::memclass), made while VEXPORT_GPU_READ_ONLY_NO_BACK is on, that lies wholly inside a window made earlier whose buffer was placed in a heap of ours (windows made while this is on: shared buffers in the small buffers' blocks, and windows in card memory the CPU maps, each then in a heap of its own) is no copy of its own: its buffer is placed over the larger window's memory at its offset (the same bytes), and its refreshes, the asks whether they copy anything and the guards' hints are the larger window's (shadow/ro_windows.rs alias_for, Shadow::update). Overlapping windows (1 MiB grid with tails) took the same title bytes once for each window holding them and kept them in memory once for each; now the bytes inside are taken once (a later refresh of the same bytes finds nothing written since) and kept once. Shader writes declared over it are left out (the console cannot write GPU read-only memory). The larger window stays as long as one placed over it does. Decided when a window is made, so VEXPORT_AB switches only windows made after; the window line counts them, their MB, those turned down and the MB their refreshes copied. Off: buffers placed over memory another buffer is placed over (allowed for buffers) are new here",
+        measured: "not measured yet",
+    },
+    Row {
+        strategy: Strategy::GpuReadOnlyWindowsInBar,
+        switch: "VEXPORT_GPU_READ_ONLY_WINDOWS_BAR",
+        class: Some(Class::GpuReadOnly),
+        job: Job::Placement,
+        on_by_default: false,
+        what: "a new window of title memory outside buffers wholly in GPU read-only memory goes into card memory the CPU maps (VEXPORT_WINDOWS_BAR_MB, which must be set and counts it) up to the line windows have while the PC's memory is under pressure (VEXPORT_WINDOWS_BAR_LINE, or 4 below the textures' line), also while it is not (the line is 80 then for other windows): such a window only goes up (no shader writes it, so no snapshot or compare reads the mapping), and in the card's memory it is not the PC's, which the title then has for itself; the refresh writes it as it wrote the PC's memory (shadow.rs window_mapped_for, shadow/ro_windows.rs line_for). Past the line or the MB the window is the PC's as before. Decided when a window is made; the window line counts those placed so",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -550,6 +574,17 @@ mod tests {
             assert_eq!(
                 (row.switch, row.on_by_default, row.class, row.job, row.measured),
                 (switch, on, None, super::Job::Back, "not measured yet")
+            );
+        }
+        // The GPU read-only windows': both off until a run shows them.
+        for (strategy, switch, job) in [
+            (Strategy::GpuReadOnlyWindowAlias, "VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS", super::Job::Up),
+            (Strategy::GpuReadOnlyWindowsInBar, "VEXPORT_GPU_READ_ONLY_WINDOWS_BAR", super::Job::Placement),
+        ] {
+            let row = &TABLE[strategy as usize];
+            assert_eq!(
+                (row.switch, row.on_by_default, row.class, row.job, row.measured),
+                (switch, false, Some(crate::memclass::Class::GpuReadOnly), job, "not measured yet")
             );
         }
     }

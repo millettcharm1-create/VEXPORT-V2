@@ -130,6 +130,67 @@ fn coherent(memory: Option<HostMemory>, on: impl FnOnce() -> bool) -> bool {
     memory == Some(HostMemory::Integrated { cache_coherent: true }) && on()
 }
 
+/// A buffer of `size` bytes in card memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`), as
+/// `crate::host::Host::mapped_card_buffer` makes one (resident, mapped, shaders may write it, the CPU should only
+/// write it), but placed at the start of a heap of its own, which comes with it: other buffers may then be placed over
+/// parts of its memory (`crate::shadow`'s `VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS`). `None` where the device has no such
+/// memory (the caller asks `Host::mapped_card_memory` first) or refuses.
+pub(crate) fn mapped_heap_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8, ID3D12Heap)> {
+    let bytes = size.max(1).next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: bytes,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        return None;
+    }
+    let heap = heap?;
+    if crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)).is_err() {
+        return None;
+    }
+    let (buffer, data) = placed_buffer(device, &heap, 0, size)?;
+    Some((buffer, data, heap))
+}
+
+/// A buffer of `size` bytes placed at `offset` in `heap` (a heap of buffers the CPU maps: the PC's memory, or card
+/// memory the CPU maps), in the state a buffer of its own starts in, shaders may write it, and mapped. The heap's
+/// memory there may hold another buffer already: buffers may lie over one another, and both then show the same bytes.
+/// `offset` lies on 64 KiB and the buffer within the heap, or the device refuses (`None`).
+pub(crate) fn placed_buffer(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: plain creation and mapping; the heap outlives the buffer (the buffer holds it).
+    let result = unsafe {
+        device.CreatePlacedResource(heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made).and_then(|()| {
+            made.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data))
+        })
+    };
+    match (result, made) {
+        (Ok(()), Some(buffer)) if !data.is_null() => Some((buffer, data.cast())),
+        (Err(e), _) => {
+            tracing::debug!(error = %e, offset, size, "no buffer placed in a heap of ours");
+            None
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{HostMemory, coherent, decode, encode, of, separate};
