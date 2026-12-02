@@ -6827,8 +6827,15 @@ impl Host {
     /// bytes, which that flight's landing then finds merged already; and
     /// nothing is sent back up. `plans` come with the value signalled behind
     /// their flight. `meanwhile` is called while the fetch is on its way, if
-    /// there is one.
-    fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
+    /// there is one. `fetching`, if given, is told the title ranges of the
+    /// pieces fetched, before they are (`waits::narrow`).
+    fn relay_card_back(
+        &self,
+        plans: &[(&CardPlan, u64)],
+        fetch: &mut Option<RelayFetch>,
+        meanwhile: &mut dyn FnMut(),
+        fetching: Option<&mut dyn FnMut(&[(usize, usize)])>,
+    ) {
         use crate::land;
         let gathering = std::time::Instant::now();
         let differs = {
@@ -6951,6 +6958,15 @@ impl Host {
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
         at = waits::part(waits::CHECK, at);
+        // (`crate::policy::Strategy::WrittenEarly`: whole pieces with the fetch check, too.)
+        if let Some(fetching) = fetching {
+            let titles: Vec<(usize, usize)> = pieces
+                .iter()
+                .chain(check.iter().flat_map(|c| c.copies.iter()))
+                .map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, shadow.span().0 as usize + hi))
+                .collect();
+            fetching(&titles);
+        }
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
@@ -6988,8 +7004,21 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let copies = check.as_ref().map_or(&pieces, |c| &c.copies);
+                land::count(land::stat::FETCH_PIECES, copies.len() as u64);
+                if land::fetch_join() {
+                    // Pieces one behind the other in a copy and in the fetch's memory: one command (land.rs).
+                    let keys: Vec<_> = copies.iter().map(|(s, lo, hi, at)| (std::sync::Arc::as_ptr(s) as usize, *lo, *hi, *at)).collect();
+                    let joined = land::joined_fetches(&keys);
+                    land::count(land::stat::FETCH_COMMANDS, joined.len() as u64);
+                    for (i, lo, len, at) in joined {
+                        list.CopyBufferRegion(&buffer, at, &copies[i].0.buffer, lo as u64, len);
+                    }
+                } else {
+                    land::count(land::stat::FETCH_COMMANDS, copies.len() as u64);
+                    for (shadow, lo, hi, at) in copies {
+                        list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    }
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -7171,14 +7200,27 @@ impl Host {
                     }
                 }
                 let mut hand_back = relay_hand_back(&back);
+                // `crate::policy::Strategy::WrittenEarly`: what of these flights' declared writes stays
+                // in the line's written ranges whatever is fetched (host/waits.rs).
+                let kept = crate::policy::on(crate::policy::Strategy::WrittenEarly).then(|| waits::kept_landing(&flights, &plans));
+                let mut narrow = |fetched: &[(usize, usize)]| {
+                    if let Some(kept) = &kept {
+                        waits::narrow(kept, fetched);
+                    }
+                };
                 waits::part(waits::LOOK, at);
                 stage.next("landing: copies in the card's memory");
-                self.relay_card_back(&plans, fetch, &mut || {
-                    if crate::land::on() {
-                        let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
-                        hand_back.look(crate::land::stat::SCAN_BESIDE);
-                    }
-                });
+                self.relay_card_back(
+                    &plans,
+                    fetch,
+                    &mut || {
+                        if crate::land::on() {
+                            let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
+                            hand_back.look(crate::land::stat::SCAN_BESIDE);
+                        }
+                    },
+                    kept.is_some().then_some(&mut narrow as &mut dyn FnMut(&[(usize, usize)])),
+                );
                 at = waits::again(at);
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();

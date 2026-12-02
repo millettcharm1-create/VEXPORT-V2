@@ -102,6 +102,15 @@ pub(crate) enum Strategy {
     /// With `VEXPORT_INPLACE` on, a title texture whose console layout is the host's row-major one (linear, one 2D
     /// level, one layer) is a texture placed over its title memory, read where it lies: no staging, no upload.
     InPlaceTextures,
+    /// A fetched piece landed through a view of ours leaves out, with one compare, the 4 KiB pages the card did
+    /// not change, instead of scanning and merging every page.
+    LandPageTest,
+    /// The relay's fetch records one copy command per run of pieces that lie one behind the other, not one per
+    /// piece.
+    FetchJoin,
+    /// With the relay, once the pieces of copies in the card's memory to fetch are known, the memory flights may
+    /// write no longer holds the rest of what the landing flights declared there, so a wait for a read of it ends.
+    WrittenEarly,
 }
 
 /// One row of [`TABLE`].
@@ -120,7 +129,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 22] = [
+pub(crate) static TABLE: [Row; 25] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -319,6 +328,33 @@ pub(crate) static TABLE: [Row; 22] = [
         what: "with VEXPORT_INPLACE on (1 or 2), a title texture the title fills whose console layout is the host's row-major one (linear, 2D, one level, one layer, one sample, not block-compressed, not a depth format, no other view in another format over it, starting on a 64 KiB line, rows of the same bytes and pitch as the host's row-major footprint) in private memory committed whole is a row-major cross-adapter texture placed in a heap opened over that memory (OpenExistingHeapFromAddress1), if the card samples such textures (CrossAdapterRowMajorTextureSupported): the card reads the title's bytes where they lie, so the title's CPU writes are seen at the next submission with no staging buffer, hash, detiling or upload, and the title's copies into it land in its memory (no zeros first, no copy-back). Every other texture keeps the staged path (inplace.rs texture_shape, rows_match, place_texture, texture_for; resource.rs in_place_copy; texture.rs upload_from, staging, unchanged, zeros; decided when a host copy is made, so VEXPORT_AB switches only copies made after)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::LandPageTest,
+        switch: "VEXPORT_LAND_PAGE_TEST",
+        class: None,
+        job: Job::Back,
+        on_by_default: true,
+        what: "a piece of a copy in the card's memory landed through a view of ours (VEXPORT_LAND_BESIDE) first compares each 4 KiB page of what was fetched with the copy's CPU side, 32 bytes at a time (safecopy.rs differ), and leaves out the pages that are the same: no scan of 8-byte cells for the notes and no merge of them, which found nothing there and stored nothing. Through the title's own address the pages were already compared so (the guard is opened only for those that differ). Title memory, the CPU side and the notes end the same either way, so it is on (land.rs page_test, piece_with; asked at each piece, so VEXPORT_AB switches it by turns; the landing line counts the pages left out)",
+        measured: "not measured yet",
+    },
+    Row {
+        strategy: Strategy::FetchJoin,
+        switch: "VEXPORT_FETCH_JOIN",
+        class: None,
+        job: Job::Back,
+        on_by_default: true,
+        what: "the relay's fetch of the pieces shaders changed in copies in the card's memory records one CopyBufferRegion for each run of pieces that begin in the same copy where the one before ends and lie right behind it in the fetch's memory, not one for each piece (64 KiB, or 4 KiB with VEXPORT_CARD_COMPARE_4K): the same bytes to the same places, fewer commands for the relay's thread to record and the copy queue to run (land.rs joined_fetches; host.rs relay_card_back; asked at each fetch, so VEXPORT_AB switches it by turns; the landing line counts pieces and commands)",
+        measured: "not measured yet",
+    },
+    Row {
+        strategy: Strategy::WrittenEarly,
+        switch: "VEXPORT_WRITTEN_EARLY",
+        class: None,
+        job: Job::Back,
+        on_by_default: false,
+        what: "with the relay: as soon as the thread that lands flights knows which pieces of copies in the card's memory it fetches for the flights it lands (the compare's flags, after the card ran them), the title memory flights may write (the line's written ranges, which a submission that reads title memory waits on: VEXPORT_RELAY=2's waits for reads, memory values, the steps done on the card) keeps of those flights' declared writes to such copies only the pieces fetched; what they declared in copies in the PC's memory and in textures read back stays, as do the flights still on the card, and waiters look again at once. A read of title memory that a landing flight was declared to write but did not change goes on while the fetch and merge run, not after the whole landing (host/waits.rs narrowed; host.rs relay_land, relay_card_back; asked at each landing, so VEXPORT_AB switches it by turns; the waits line counts the narrowings and the MB let go). Off by default: it lets submissions be prepared earlier, resting on the compare's flags as the copy-back already does",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -469,6 +505,18 @@ mod tests {
             (textures.switch, textures.on_by_default, textures.class, textures.job, textures.measured),
             ("VEXPORT_INPLACE_TEXTURES", false, None, super::Job::Placement, "not measured yet")
         );
+        // The copy-back's: two pure cost cuts on, the change of when waits end off.
+        for (strategy, switch, on) in [
+            (Strategy::LandPageTest, "VEXPORT_LAND_PAGE_TEST", true),
+            (Strategy::FetchJoin, "VEXPORT_FETCH_JOIN", true),
+            (Strategy::WrittenEarly, "VEXPORT_WRITTEN_EARLY", false),
+        ] {
+            let row = &TABLE[strategy as usize];
+            assert_eq!(
+                (row.switch, row.on_by_default, row.class, row.job, row.measured),
+                (switch, on, None, super::Job::Back, "not measured yet")
+            );
+        }
     }
 
     /// Unset is the default; `0` is off; anything else is on.
