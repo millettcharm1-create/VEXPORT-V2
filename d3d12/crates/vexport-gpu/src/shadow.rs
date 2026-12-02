@@ -4098,6 +4098,11 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// [`LIVE`], for the one-copy line (`crate::inplace::one_copy_line`), in every build.
+pub(crate) fn live_copies() -> [u64; 2] {
+    LIVE.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -7603,6 +7608,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        // GPU read-only, with `VEXPORT_TITLE_ONE_COPY`: in place through its committed section, no copy at all
+        // (inplace/one_copy.rs says which; big ones only at 2).
+        if let Some(placed) = crate::inplace::one_copy_for(key.0, len, false, big) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         // GPU read-only, with `VEXPORT_GPU_READ_ONLY_IN_BAR`: one buffer in card memory the CPU maps, no CPU side.
         if gpu_ro_bar_wanted(key.0, len, size)
             && let Some((buffer, data)) = ro_bar_for(size)
@@ -8606,7 +8617,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::port::place_for(start, len, true)
+        .or_else(|| crate::inplace::place_for(start, len, true))
+        .or_else(|| crate::inplace::one_copy_for(start, len, true, false))
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
