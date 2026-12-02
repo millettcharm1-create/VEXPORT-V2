@@ -39,6 +39,30 @@
 //! again tells it written too. Other views of its page cannot be clean while it is open ([`super::protect_alias`]
 //! leaves it as it leaves a resting block), so they are told written at every asking too. Nothing here ever makes a
 //! block clean, or keeps an asking from telling a block written: it only leaves out a change of protection.
+//!
+//! # By frames (`crate::policy::Strategy::GuardStayFrames`, `VEXPORT_GUARD_STAY_FRAMES`; off by default)
+//!
+//! In gameplay (play-1201-210317, with `VEXPORT_GUARD_STAY_OPEN=1`) the streak almost never filled: 1.0 stay begun
+//! a frame against 116.5 records ended by a clean asking, while 618 blocks a frame were made read-only again and
+//! ~470 faults taken. The title writes most such blocks once a frame, and a block is asked about several times a
+//! frame: the askings between two writes find it clean, which ended its record. So here, with the switch on, what
+//! counts is the frames an asking found a block written in, not the askings in a row:
+//!
+//! - **written frames**: a record keeps a bit for each of the last 32 frames, set when an asking found the block
+//!   written by the title (opened by a fault since it was made read-only). A clean asking sets nothing and ends
+//!   nothing; a record with no such frame in the window goes.
+//! - **stay**: a block found written in [`Frames::written`] of the last [`Frames::window`] frames (3 of 4 unless
+//!   `VEXPORT_GUARD_STAY_FRAMES_WRITTEN`, `VEXPORT_GUARD_STAY_FRAMES_WINDOW`) stays open 2 frames, then 4, ... up to
+//!   [`most`], as above, told written at every asking.
+//! - **askings' bound**: every asking of an open block copies it whole, where a guarded one written once a frame is
+//!   copied once. A block asked about more than [`Frames::askings`] times in the frame before (4 unless
+//!   `VEXPORT_GUARD_STAY_FRAMES_ASKINGS`) does not begin a stay, and a stay ends at once (a probe) at the asking
+//!   past the bound in a frame: what a stay costs is at most that many whole copies a frame, against a change of
+//!   protection (~12 us in that run, with the guards' lock held) and a fault (~14 us) saved.
+//! - **probe**: as above; a block found written again in the frame of its probe or the next stays open again at
+//!   once, twice as long; one not, starts again from its written frames.
+//!
+//! Why no write is missed: as above. Only what leaves a block open changes, never what an asking tells.
 
 use super::Bits;
 use std::sync::Mutex;
@@ -53,12 +77,79 @@ pub(crate) fn on() -> bool {
     crate::policy::on(crate::policy::Strategy::GuardStayOpen)
 }
 
+/// Whether the stay by frames is on now (`VEXPORT_GUARD_STAY_FRAMES`; asked at each asking: `VEXPORT_AB` switches
+/// it by turns). With it on, the askings in a row ([`on`]) are not looked at.
+pub(crate) fn frames_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FRAMES_ON_IN_TEST.get() {
+        return on;
+    }
+    crate::policy::on(crate::policy::Strategy::GuardStayFrames)
+}
+
+/// Which rule leaves blocks open now, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Streak,
+    Frames,
+}
+
+fn mode() -> Option<Mode> {
+    if frames_on() {
+        Some(Mode::Frames)
+    } else if on() {
+        Some(Mode::Streak)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`on`] for what this thread asks (`None`: the policy's).
     pub(crate) static ON_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`frames_on`] for what this thread asks (`None`: the policy's).
+    pub(crate) static FRAMES_ON_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`frame`] for what this thread asks (`None`: the frame's).
     pub(crate) static FRAME_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The settings of the stay by frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Frames {
+    /// Frames found written, of the last [`Frames::window`], before a block stays open.
+    pub(crate) written: u32,
+    /// The frames looked back over (1 to 32).
+    pub(crate) window: u32,
+    /// The most askings of an open block in a frame.
+    pub(crate) askings: u16,
+}
+
+impl Frames {
+    fn mask(&self) -> u32 {
+        if self.window >= 32 { u32::MAX } else { (1u32 << self.window) - 1 }
+    }
+}
+
+/// The stay by frames' settings (`VEXPORT_GUARD_STAY_FRAMES_WRITTEN`, `_WINDOW`, `_ASKINGS`).
+pub(crate) fn frames() -> Frames {
+    static F: std::sync::OnceLock<Frames> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        parse_frames(
+            var("VEXPORT_GUARD_STAY_FRAMES_WRITTEN").as_deref(),
+            var("VEXPORT_GUARD_STAY_FRAMES_WINDOW").as_deref(),
+            var("VEXPORT_GUARD_STAY_FRAMES_ASKINGS").as_deref(),
+        )
+    })
+}
+
+fn parse_frames(written: Option<&str>, window: Option<&str>, askings: Option<&str>) -> Frames {
+    let num = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u32>().ok());
+    let window = num(window).map_or(4, |n| n.clamp(1, 32));
+    let written = num(written).map_or(3, |n| n.clamp(1, window));
+    let askings = num(askings).map_or(4, |n| n.clamp(1, 1000)) as u16;
+    Frames { written: written.min(window), window, askings }
 }
 
 /// The frame now ([`crate::frame::current`]).
@@ -106,6 +197,16 @@ struct Record {
     level: u8,
     /// The frame its stay ends (0: not staying, or its stay ended and it was made read-only again).
     until: u64,
+    /// By frames: the frame of bit 0 of `written`.
+    seen: u64,
+    /// By frames: the frames an asking found it written by the title in, bit 0 for `seen`, bit 1 the frame before.
+    written: u32,
+    /// By frames: askings of it in frame `seen`.
+    asks: u16,
+    /// By frames: askings of it in the frame before `seen` (0 if it had none, or `seen` came later).
+    asks_before: u16,
+    /// By frames: the frame of its last probe while it may still stay open again at once (0: none).
+    probed: u64,
 }
 
 /// What [`Record::found_written`] decided.
@@ -119,6 +220,8 @@ enum Found {
     Begins,
     /// Staying: left open.
     Stays,
+    /// By frames: asked about too often in this frame for its stay: made read-only again, as a probe.
+    Cut,
 }
 
 impl Record {
@@ -136,6 +239,11 @@ impl Record {
         if self.streak < streak {
             return Found::Guard;
         }
+        self.begin(now, most)
+    }
+
+    /// A stay begins at frame `now`, twice as long as the one before in a row.
+    fn begin(&mut self, now: u64, most: u64) -> Found {
         let frames = FIRST.checked_shl(u32::from(self.level)).unwrap_or(u64::MAX).min(most).max(1);
         self.until = now.saturating_add(frames);
         self.level = self.level.saturating_add(1).min(16);
@@ -144,6 +252,71 @@ impl Record {
 
     fn staying(&self, now: u64) -> bool {
         self.until != 0 && now < self.until
+    }
+
+    /// By frames: on to frame `now` (the bits and askings of the frames between go).
+    fn roll(&mut self, now: u64) {
+        if now <= self.seen {
+            return;
+        }
+        let gone = now - self.seen;
+        self.asks_before = if gone == 1 { self.asks } else { 0 };
+        self.asks = 0;
+        self.written = if gone >= 32 { 0 } else { self.written << gone };
+        self.seen = now;
+    }
+
+    /// By frames: an asking at frame `now` found the block written (not read-only by our hand, not resting).
+    fn found_written_in_frames(&mut self, now: u64, f: &Frames, most: u64) -> Found {
+        self.roll(now);
+        self.asks = self.asks.saturating_add(1);
+        if self.until != 0 {
+            if now < self.until && self.asks <= f.askings {
+                return Found::Stays;
+            }
+            // Its stay is over, or it is asked about too often for one: made read-only again, and what the
+            // asking after says decides. (Open, it was not written by the title as far as anyone knows: no bit.)
+            let cut = now < self.until;
+            self.until = 0;
+            self.probed = now;
+            return if cut { Found::Cut } else { Found::Probe };
+        }
+        // Read-only since it was last asked about, and opened by the title's fault since: written in this frame.
+        self.written |= 1;
+        let bounded = self.asks <= f.askings && self.asks_before <= f.askings;
+        if self.probed != 0 {
+            let again = now <= self.probed.saturating_add(1);
+            self.probed = 0;
+            if again && bounded {
+                return self.begin(now, most);
+            }
+            if !again {
+                self.level = 0;
+            }
+        }
+        if bounded && (self.written & f.mask()).count_ones() >= f.written {
+            return self.begin(now, most);
+        }
+        Found::Guard
+    }
+
+    /// By frames: an asking at frame `now` found the block clean. Whether the record is still wanted.
+    fn found_clean_in_frames(&mut self, now: u64, f: &Frames) -> bool {
+        self.roll(now);
+        self.asks = self.asks.saturating_add(1);
+        if self.until != 0 && now >= self.until {
+            // Its stay ended and it was made read-only another way (another view's asking): as a probe.
+            self.until = 0;
+            self.probed = now;
+        }
+        self.alive_in_frames(now, f)
+    }
+
+    /// By frames: whether the record still says anything: staying, just probed, or written within the window.
+    fn alive_in_frames(&self, now: u64, f: &Frames) -> bool {
+        let gone = now.saturating_sub(self.seen);
+        let written = if gone >= 32 { 0 } else { self.written << gone };
+        self.until != 0 || (self.probed != 0 && now <= self.probed.saturating_add(1)) || written & f.mask() != 0
     }
 }
 
@@ -157,11 +330,13 @@ static NOTED: Bits = Bits::new();
 
 /// Since the last line: stays begun, askings that left a block open (changes of protection, and the faults after
 /// them, left out), stays ended by a probe, records ended by a clean asking.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const BEGUN: usize = 0;
 const LEFT_OPEN: usize = 1;
 const PROBES: usize = 2;
 const ENDED: usize = 3;
+/// By frames: stays ended by the askings' bound.
+const CUT: usize = 4;
 
 fn records() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, Record, std::hash::BuildHasherDefault<super::PageHash>>> {
     RECORDS.lock().unwrap_or_else(|e| e.into_inner())
@@ -170,14 +345,18 @@ fn records() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, 
 /// An asking found `block` written (it is not read-only by our hand, and is not resting) and would make it
 /// read-only: whether it is left open instead. Called by [`super::guard`] for blocks of view memory only.
 pub(super) fn keeps_open(block: usize) -> bool {
-    if !on() {
+    let Some(mode) = mode() else {
         return false;
-    }
+    };
     let now = frame();
+    let f = frames();
     let mut records = records();
     if records.len() >= MOST_RECORDS && !records.contains_key(&block) {
         records.retain(|b, r| {
-            let keep = r.staying(now);
+            let keep = match mode {
+                Mode::Streak => r.staying(now),
+                Mode::Frames => r.staying(now) || r.alive_in_frames(now, &f),
+            };
             if !keep {
                 NOTED.clear(*b);
             }
@@ -187,7 +366,11 @@ pub(super) fn keeps_open(block: usize) -> bool {
             return false;
         }
     }
-    let found = records.entry(block).or_default().found_written(now, streak(), most());
+    let record = records.entry(block).or_default();
+    let found = match mode {
+        Mode::Streak => record.found_written(now, streak(), most()),
+        Mode::Frames => record.found_written_in_frames(now, &f, most()),
+    };
     // (Under the lock, as [`asked`] clears it: a record always has its bit.)
     NOTED.set(block);
     drop(records);
@@ -195,6 +378,10 @@ pub(super) fn keeps_open(block: usize) -> bool {
         Found::Guard => false,
         Found::Probe => {
             COUNTS[PROBES].fetch_add(1, Relaxed);
+            false
+        }
+        Found::Cut => {
+            COUNTS[CUT].fetch_add(1, Relaxed);
             false
         }
         Found::Begins => {
@@ -211,7 +398,7 @@ pub(super) fn keeps_open(block: usize) -> bool {
 
 /// Whether `block` stays open now ([`super::protect_alias`] leaves it, as a resting block).
 pub(super) fn staying(block: usize) -> bool {
-    if !NOTED.any(block, block + 1) || !on() {
+    if !NOTED.any(block, block + 1) || mode().is_none() {
         return false;
     }
     let now = frame();
@@ -219,7 +406,7 @@ pub(super) fn staying(block: usize) -> bool {
 }
 
 /// An asking of blocks `[first, last)` found written `written` (in order) and the others not: the records of those
-/// it found clean end.
+/// it found clean end (by frames: are counted, and end once no frame of the window found them written).
 pub(super) fn asked(first: usize, last: usize, written: &[usize]) {
     if !NOTED.any(first, last) {
         return;
@@ -228,8 +415,13 @@ pub(super) fn asked(first: usize, last: usize, written: &[usize]) {
     if clean.is_empty() {
         return;
     }
+    let by_frames = mode() == Some(Mode::Frames);
+    let (now, f) = (frame(), frames());
     let mut records = records();
     for block in clean {
+        if by_frames && records.get_mut(&block).is_some_and(|r| r.found_clean_in_frames(now, &f)) {
+            continue;
+        }
         if records.remove(&block).is_some() {
             COUNTS[ENDED].fetch_add(1, Relaxed);
         }
@@ -257,13 +449,17 @@ pub(super) fn line(frames: f64) {
         return;
     }
     let per = |v: u64| v as f64 / frames.max(1.0);
+    let by_frames = mode() == Some(Mode::Frames);
     tracing::info!(
-        "guards left open by askings (VEXPORT_GUARD_STAY_OPEN) per frame: stays begun {:.1}, askings that left a block \
-         open {:.1} (a change of protection and the fault after it each, left out), probes {:.1}, records ended by a \
-         clean asking {:.1}; blocks with a record {}",
+        "guards left open {} per frame: stays begun {:.1}, askings that left a block \
+         open {:.1} (a change of protection and the fault after it each, left out), probes {:.1}, stays cut by the \
+         askings' bound {:.1}, records ended by {} {:.1}; blocks with a record {}",
+        if by_frames { "by frames (VEXPORT_GUARD_STAY_FRAMES)" } else { "by askings (VEXPORT_GUARD_STAY_OPEN)" },
         per(n[BEGUN]),
         per(n[LEFT_OPEN]),
         per(n[PROBES]),
+        per(n[CUT]),
+        if by_frames { "frames with no write" } else { "a clean asking" },
         per(n[ENDED]),
         records().len(),
     );
@@ -271,7 +467,96 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Found, Record, parse_most, parse_streak};
+    use super::{Found, Frames, Record, parse_frames, parse_most, parse_streak};
+
+    const F: Frames = Frames { written: 3, window: 4, askings: 4 };
+
+    /// By frames: a block written once a frame and found clean between stays open from its third frame written;
+    /// clean askings end nothing.
+    #[test]
+    fn by_frames_a_block_written_once_a_frame_stays_open() {
+        let mut r = Record::default();
+        for now in [100, 101] {
+            assert_eq!(r.found_written_in_frames(now, &F, 32), Found::Guard);
+            assert!(r.found_clean_in_frames(now, &F), "a clean asking keeps the record");
+            assert!(r.found_clean_in_frames(now, &F));
+        }
+        assert_eq!(r.found_written_in_frames(102, &F, 32), Found::Begins);
+        assert_eq!(r.until, 104);
+        assert_eq!(r.found_written_in_frames(102, &F, 32), Found::Stays);
+        assert_eq!(r.found_written_in_frames(103, &F, 32), Found::Stays);
+        assert_eq!(r.found_written_in_frames(104, &F, 32), Found::Probe);
+        // Written again in the frame of its probe: open at once, twice as long.
+        assert_eq!(r.found_written_in_frames(104, &F, 32), Found::Begins);
+        assert_eq!(r.until, 108);
+    }
+
+    /// By frames: a gap of a frame is allowed (3 of 4), two are not; and a record no frame of the window found
+    /// written goes at its next clean asking.
+    #[test]
+    fn by_frames_the_window_counts_and_ends_a_record() {
+        let mut r = Record::default();
+        assert_eq!(r.found_written_in_frames(10, &F, 32), Found::Guard);
+        assert_eq!(r.found_written_in_frames(11, &F, 32), Found::Guard);
+        assert_eq!(r.found_written_in_frames(13, &F, 32), Found::Begins, "10, 11 and 13 of 10-13");
+        let mut r = Record::default();
+        assert_eq!(r.found_written_in_frames(10, &F, 32), Found::Guard);
+        assert_eq!(r.found_written_in_frames(12, &F, 32), Found::Guard);
+        assert_eq!(r.found_written_in_frames(14, &F, 32), Found::Guard, "10 is out of 11-14");
+        assert!(r.found_clean_in_frames(17, &F), "14 is still in 14-17");
+        assert!(!r.found_clean_in_frames(18, &F), "nothing in 15-18: the record goes");
+    }
+
+    /// By frames: a block asked about more than the bound in a frame does not begin a stay, and a stay is cut at
+    /// the asking past it (made read-only again, as a probe).
+    #[test]
+    fn by_frames_too_many_askings_cut_a_stay() {
+        let mut r = Record::default();
+        assert_eq!(r.found_written_in_frames(1, &F, 32), Found::Guard);
+        assert_eq!(r.found_written_in_frames(2, &F, 32), Found::Guard);
+        for _ in 0..5 {
+            assert!(r.found_clean_in_frames(2, &F));
+        }
+        assert_eq!(r.found_written_in_frames(3, &F, 32), Found::Guard, "asked about 6 times the frame before");
+        // Frame 4 after a quiet frame 3 (one asking): begins.
+        assert_eq!(r.found_written_in_frames(4, &F, 32), Found::Begins);
+        for _ in 0..3 {
+            assert_eq!(r.found_written_in_frames(4, &F, 32), Found::Stays);
+        }
+        assert_eq!(r.found_written_in_frames(4, &F, 32), Found::Cut, "the fifth asking of frame 4");
+        assert!(!r.staying(4));
+        // Written again in frame 4, but past the bound: guarded; in frame 5 too (frame 4 was past it); in frame 6,
+        // after a frame within it, open again.
+        assert_eq!(r.found_written_in_frames(4, &F, 32), Found::Guard);
+        assert_eq!(r.found_written_in_frames(5, &F, 32), Found::Guard);
+        assert_eq!(r.found_written_in_frames(6, &F, 32), Found::Begins);
+    }
+
+    /// By frames: a probe that finds nothing written in its frame and the next starts from the written frames
+    /// again, at the first stay's length.
+    #[test]
+    fn by_frames_a_quiet_probe_starts_again() {
+        let mut r = Record::default();
+        for now in 1..=3 {
+            r.found_written_in_frames(now, &F, 32);
+        }
+        assert_eq!(r.until, 5);
+        assert_eq!(r.found_written_in_frames(5, &F, 32), Found::Probe);
+        assert!(r.found_clean_in_frames(6, &F));
+        assert_eq!(r.found_written_in_frames(8, &F, 32), Found::Guard, "the stay's frames found nothing");
+        assert_eq!(r.found_written_in_frames(9, &F, 32), Found::Guard);
+        assert_eq!(r.found_written_in_frames(10, &F, 32), Found::Begins);
+        assert_eq!(r.until, 12, "the first stay's length");
+    }
+
+    #[test]
+    fn frames_settings_are_read_within_their_bounds() {
+        assert_eq!(parse_frames(None, None, None), F);
+        assert_eq!(parse_frames(Some("9"), Some("6"), Some("0")), Frames { written: 6, window: 6, askings: 1 });
+        assert_eq!(parse_frames(Some("1"), Some("99"), Some("x")), Frames { written: 1, window: 32, askings: 4 });
+        assert_eq!(F.mask(), 0b1111);
+        assert_eq!(Frames { written: 1, window: 32, askings: 1 }.mask(), u32::MAX);
+    }
 
     /// A block found written at `streak` askings in a row stays open; the stay ends at its frame, the next asking
     /// that finds it written again begins a stay twice as long, up to the most.

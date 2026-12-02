@@ -385,6 +385,32 @@ Ideas not built yet, from the measurements and the sources above:
   - A line of the frame lines (diagnostics) counts each: writes that put a flush off and refreshes carried, runs
     refreshed together, and the submitting thread's other work and wait at the join. To measure:
     `VEXPORT_AB=10,VEXPORT_FLUSH_PUT_OFF,VEXPORT_SHADER_WRITES_TOGETHER,VEXPORT_FRONT_BESIDE` (or one at a time).
+- Cut the guards' churn. Built since, not measured in the game yet. In gameplay (play-1201-210317, with
+  `VEXPORT_GUARD_HOT=100` and `VEXPORT_GUARD_STAY_OPEN=1`) all threads spent 7.3 ms a frame changing protections
+  (618 blocks made read-only) and 4.4 ms waiting for the guards' lock, and the stay by askings in a row began 1.0 stay
+  a frame against 116.5 records ended by a clean asking: the title writes such blocks once a frame, and the askings
+  between two writes find them clean.
+  - `VEXPORT_GUARD_STAY_FRAMES` (off; policy.rs `GuardStayFrames`, `watch/stay.rs`): the record of a block keeps
+    the frames an asking found it written by the title in (opened by a fault since it was made read-only); a clean
+    asking ends nothing. Written in 3 of the last 4 frames (`VEXPORT_GUARD_STAY_FRAMES_WRITTEN`, `_WINDOW`) and asked
+    about at most 4 times in the frame before (`VEXPORT_GUARD_STAY_FRAMES_ASKINGS`), it stays open 2, 4, ... 32
+    frames, told written at every asking as before; the asking past that bound in a frame makes it read-only again.
+    What it trades: a change of protection and a fault a frame against at most that many whole copies of the block
+    a frame (the upload-once run showed copies are what an open block costs). Off: it changes what is copied.
+  - `VEXPORT_GUARD_ALIAS_RUNS` (on; `GuardAliasRuns`, `watch.rs` `cover_by_runs`): the other views of a run of
+    blocks being made read-only (the CPU-only class's guards: 25.5 MB a frame made read-only again) were changed a
+    block at a time; now one `VirtualProtect` per run of touching blocks that one `VirtualQuery` finds one region of
+    one view (committed, read-write or read-only), block by block otherwise. The same blocks end read-only and noted
+    the same before the asking returns, so it is on.
+  - `VEXPORT_GUARD_ONE_HOLD` (on; `GuardOneHold`, `watch.rs` `guard`, `guard_shared`): with renderer port #6 an
+    asking took the guards' lock shared for its look and again for its changes; a waiting writer (a view mapped,
+    memory freed, a file read) makes readers wait, so each taking could. Where the look finds blocks written and no
+    hole to ask Windows about, the hold is kept to the end of the changes. Nothing it looked at can change between,
+    so it is on.
+  - Counted on a line beside renderer port 6's (every build): runs of other views and the changes they left out,
+    askings that kept their hold; the stay line says which rule left blocks open and the stays cut by the bound. To
+    measure: `VEXPORT_AB=10,VEXPORT_GUARD_STAY_FRAMES` (or `VEXPORT_GUARD_ALIAS_RUNS`, `VEXPORT_GUARD_ONE_HOLD`) and
+    the asking line's "waiting for the guards" and "changing protections" per phase.
 
 ## The audit of 2026-12-01 (issue #1 of this repository)
 
