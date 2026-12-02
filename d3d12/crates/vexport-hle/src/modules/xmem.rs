@@ -1527,7 +1527,8 @@ fn alias_chunk() -> usize {
 /// are to show are looked up now, while their sources show them (the title maps other pages into
 /// its pool next); what comes back maps them, once, on whichever thread calls it.
 pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bool + Send> {
-    if ranges.iter().any(|&(to, from, _)| to as usize % PAGE != 0 || (from != 0 && from as usize % PAGE != 0)) {
+    let off_page = |at: u64| !(at as usize).is_multiple_of(PAGE);
+    if ranges.iter().any(|&(to, from, _)| off_page(to) || (from != 0 && off_page(from))) {
         // Not on pages: as before, in the call.
         let done = map_aliases(ranges);
         return Box::new(move || done);

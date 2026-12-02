@@ -21,7 +21,7 @@ method, scope and caveats. No game data is included.
 | [dev-tools.md](dev-tools.md) | The development CLI `scripts/dev.py`: `discover` (text or `--json`, schema version 1) lists the boot-trace analyzer and the guest-scene runner with their help commands and prerequisites, without running them; live attach, pause, step and screenshots are not available through it. |
 | [agent_collaboration.md](agent_collaboration.md) | How contributors' coding agents work together through GitHub: which machine profile takes which work, the `AGENT-MSG`, `RUN` and `TEST-WANTED` blocks, and the evidence tags. A convention, not a measurement. |
 | [history/README.md](history/README.md) | The original repository's surviving history as portable, hashed text: the 251 `old-pr/*` branch tips and the 135 indexed old issues, with the script that regenerates them ([#563](https://github.com/ubiquitarianism/leonida/issues/563)). |
-| [port_status.md](port_status.md) | Where the port stands: Vexport's runtime and shader pipeline as the base, what was patched in from VIctory, and what is still open. |
+| [port_status.md](port_status.md) | The earlier C++ Vulkan runtime (`runtime/`) and what was patched into it from VIctory; players now run the Rust D3D12 runtime in `d3d12/`. |
 | [port_plan.md](port_plan.md) | What the title needs that Vexport's runtime does not do yet, taken from VIctory, in the order the title hits it and where each fix lands. |
 
 ## Archives and assets

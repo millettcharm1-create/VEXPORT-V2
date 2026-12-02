@@ -1552,7 +1552,6 @@ mod host {
             // Leonida: while the trainer menu (`vexport-menu`, F4) is open,
             // the buttons it reads are kept from the title.
             state.Gamepad.wButtons &= !vexport_menu::withheld_pad();
-            #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             self.xin_last[slot] = Some(pad);
             // The scripted keys (`VEXPORT_KEYS`) also press the first
@@ -2317,9 +2316,8 @@ mod tests {
             Value::Pad(p) => assert_eq!((p.right_trigger, p.left_x), (1.0, 1.0)),
             _ => unreachable!(),
         }
-        match &state.slots[KEYBOARD].history.back().map(|r| &r.value) {
-            Some(Value::Keys(k)) => assert!(k.iter().all(|k| k.virtual_key == b'D')),
-            _ => {}
+        if let Some(Value::Keys(k)) = state.slots[KEYBOARD].history.back().map(|r| &r.value) {
+            assert!(k.iter().all(|k| k.virtual_key == b'D'));
         }
     }
 
