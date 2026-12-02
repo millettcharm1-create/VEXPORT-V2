@@ -118,6 +118,14 @@ pub(crate) enum Strategy {
     /// With the relay, once the pieces of copies in the card's memory to fetch are known, the memory flights may
     /// write no longer holds the rest of what the landing flights declared there, so a wait for a read of it ends.
     WrittenEarly,
+    /// A guarded block that askings found written in several of the last frames (not askings in a row) stays open
+    /// while frames go on so, told written at every asking, unless it is asked about too often in a frame.
+    GuardStayFrames,
+    /// The other views of a run of blocks being made read-only are made read-only by runs too, one change of
+    /// protection per run of them, not one per block.
+    GuardAliasRuns,
+    /// An asking that guards view memory holds the guards' lock once, from its look at the range to its changes.
+    GuardOneHold,
 }
 
 /// One row of [`TABLE`].
@@ -136,7 +144,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 27] = [
+pub(crate) static TABLE: [Row; 30] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -380,6 +388,33 @@ pub(crate) static TABLE: [Row; 27] = [
         what: "with the relay: as soon as the thread that lands flights knows which pieces of copies in the card's memory it fetches for the flights it lands (the compare's flags, after the card ran them), the title memory flights may write (the line's written ranges, which a submission that reads title memory waits on: VEXPORT_RELAY=2's waits for reads, memory values, the steps done on the card) keeps of those flights' declared writes to such copies only the pieces fetched; what they declared in copies in the PC's memory and in textures read back stays, as do the flights still on the card, and waiters look again at once. A read of title memory that a landing flight was declared to write but did not change goes on while the fetch and merge run, not after the whole landing (host/waits.rs narrowed; host.rs relay_land, relay_card_back; asked at each landing, so VEXPORT_AB switches it by turns; the waits line counts the narrowings and the MB let go). Off by default: it lets submissions be prepared earlier, resting on the compare's flags as the copy-back already does",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::GuardStayFrames,
+        switch: "VEXPORT_GUARD_STAY_FRAMES",
+        class: None,
+        job: Job::Track,
+        on_by_default: false,
+        what: "a 64 KiB block of view memory that askings found written (opened by a fault of the title's since it was made read-only) in VEXPORT_GUARD_STAY_FRAMES_WRITTEN (3) of the last VEXPORT_GUARD_STAY_FRAMES_WINDOW (4) frames, and asked about at most VEXPORT_GUARD_STAY_FRAMES_ASKINGS (4) times in the frame before, is not made read-only again: it stays open 2 frames, then 4, 8, ... up to VEXPORT_GUARD_STAY_OPEN_FRAMES (32), told written at every asking as a resting block is (so no write is missed), with the other views of its page. A clean asking does not end its record (a block written once a frame and asked about several times is found clean between: that ended 116 records a frame of VEXPORT_GUARD_STAY_OPEN's askings in a row); frames with no write found do. A stay ends at once, the block made read-only again (a probe), at an asking past the askings' bound in a frame (each asking of an open block copies it whole); a block found written again in the frame of its probe or the next stays open again at once, twice as long. Saves a change of protection and the title's fault after it per frame of such a block, for at most the askings' bound of whole copies a frame (watch/stay.rs Record::found_written_in_frames; watch.rs guard, guard_shared, protect_alias; supersedes VEXPORT_GUARD_STAY_OPEN while on; asked at each asking, so VEXPORT_AB switches it by turns)",
+        measured: "not measured yet",
+    },
+    Row {
+        strategy: Strategy::GuardAliasRuns,
+        switch: "VEXPORT_GUARD_ALIAS_RUNS",
+        class: None,
+        job: Job::Track,
+        on_by_default: true,
+        what: "the other views of the pages of blocks an asking makes read-only (the CPU-only class's guards are such views) are made read-only by runs of touching blocks, one VirtualProtect per run, where one VirtualQuery finds the whole run in one region (one view, committed, read-write); anything else block by block as before. The same blocks end read-only and noted the same, before the asking returns, so nothing the title writes is seen otherwise (watch.rs cover, alias_runs; asked at each asking, so VEXPORT_AB switches it by turns)",
+        measured: "not measured yet",
+    },
+    Row {
+        strategy: Strategy::GuardOneHold,
+        switch: "VEXPORT_GUARD_ONE_HOLD",
+        class: None,
+        job: Job::Track,
+        on_by_default: true,
+        what: "with renderer port #6, an asking of view memory that finds blocks written and no hole to look at keeps the guards' lock (shared) from its look at the range to the end of its changes of protection, instead of letting it go and taking it again: one wait behind a thread that holds or waits to hold the lock alone where there were two; what it looked at cannot change between (watch.rs guard, guard_shared; asked at each asking, so VEXPORT_AB switches it by turns)",
+        measured: "not measured yet",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -550,6 +585,22 @@ mod tests {
             assert_eq!(
                 (row.switch, row.on_by_default, row.class, row.job, row.measured),
                 (switch, on, None, super::Job::Back, "not measured yet")
+            );
+        }
+    }
+
+    /// The guards' churn: the stay by frames changes what is copied, so off; the other two only cut costs, so on.
+    #[test]
+    fn the_guard_churn_rows() {
+        for (strategy, switch, on) in [
+            (Strategy::GuardStayFrames, "VEXPORT_GUARD_STAY_FRAMES", false),
+            (Strategy::GuardAliasRuns, "VEXPORT_GUARD_ALIAS_RUNS", true),
+            (Strategy::GuardOneHold, "VEXPORT_GUARD_ONE_HOLD", true),
+        ] {
+            let row = &TABLE[strategy as usize];
+            assert_eq!(
+                (row.switch, row.on_by_default, row.class, row.job, row.measured),
+                (switch, on, None, super::Job::Track, "not measured yet")
             );
         }
     }

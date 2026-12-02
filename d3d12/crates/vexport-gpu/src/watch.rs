@@ -7421,6 +7421,64 @@ mod tests {
         }
     }
 
+    /// By frames (`VEXPORT_GUARD_STAY_FRAMES`, [`stay`]): a block the title writes once a frame, found clean by the
+    /// askings between, stays open from its third frame written, told written at every asking at both views; the
+    /// asking past the askings' bound in a frame makes it read-only again, and a write after that faults and is told.
+    /// With the guards held alone and shared (renderer port #6).
+    #[test]
+    fn by_frames_a_block_written_once_a_frame_stays_open() {
+        for port in [false, true] {
+            PORT_GUARD_IN_TEST.set(port);
+            stay::FRAMES_ON_IN_TEST.set(Some(true));
+            let mut frame = if port { 9500 } else { 9000 };
+            stay::FRAME_IN_TEST.set(Some(frame));
+            let (section, one, two) = two_views(BLOCK);
+            let page = |view: usize| view / PAGE;
+            // Never guarded: told written, made read-only (the first frame written).
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(!writable(one));
+            assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
+            assert_eq!(guard(one, one + BLOCK), Some(Vec::new()), "clean between the writes");
+            // The second frame: written once, clean after.
+            frame += 1;
+            stay::FRAME_IN_TEST.set(Some(frame));
+            // SAFETY (all): a view, opened by the handler.
+            unsafe { ((one + 8) as *mut u8).write(1) };
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(!writable(one), "two frames of three: guarded as before");
+            assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
+            assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+            // The third: left open.
+            frame += 1;
+            stay::FRAME_IN_TEST.set(Some(frame));
+            unsafe { ((one + 8) as *mut u8).write(2) };
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(writable(one), "written in three frames: left open");
+            let askings = usize::from(stay::frames().askings);
+            for n in 2..=askings {
+                unsafe { ((one + 8) as *mut u8).write(3) };
+                assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "told written at every asking");
+                assert!(writable(one), "asking {n} of the frame: still open");
+                assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]), "the other view cannot be clean");
+                assert!(!published(one, one + BLOCK) && !published(two, two + BLOCK));
+            }
+            // Past the bound: read-only again, and told written.
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+            assert!(!writable(one), "asked about too often in the frame: read-only again");
+            unsafe { ((one + 8) as *mut u8).write(4) };
+            assert!(writable(one), "the write faulted and opened it");
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "and is told");
+            assert!(!writable(one));
+            assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
+            assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+            assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
+            drop_views(section, &[one, two], BLOCK);
+            stay::FRAMES_ON_IN_TEST.set(None);
+            stay::FRAME_IN_TEST.set(None);
+            PORT_GUARD_IN_TEST.set(false);
+        }
+    }
+
     /// With the strategy off a block written at every asking is guarded at every asking, as before.
     #[test]
     fn with_stay_open_off_a_block_written_at_every_asking_is_guarded_each_time() {
