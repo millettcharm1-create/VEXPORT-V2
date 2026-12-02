@@ -6,7 +6,8 @@
 
 Reads the lines the host writes every ~5 s (the "N fps, M ms/frame (...)" frame line and the copystat lines right
 after it) and the ones it writes every ~1 s (preparing, asking about title memory, the card's clock, frames waited,
-residency), strips the ANSI colour codes and times every line from the log's first timestamp.
+residency), strips the ANSI colour codes and times every line from the log's first timestamp. The sync cost by the
+console's memory class (memclass.rs, one line a frame line) is reported as per-class world medians.
 
 Intervals. A frame line at time T reports the frames since the frame line before it, so the interval of frame line
 i is (T[i-1], T[i]]. With --attach interval (the default) a companion line goes to the frame line whose interval it
@@ -122,6 +123,22 @@ MAXED = {"waited_max_ms"}           # the longest of the interval, not the mean
 
 DEFAULT_SPACING = 5.0
 
+# The sync cost by the console's memory class (crate vexport-gpu, memclass.rs, cost_line), one line a frame-rate
+# window: per class the host copies alive now and, per frame, what keeping them in sync took.
+CLASS_COST_PREFIX = "sync cost by the console's class"
+CLASSES = [("CPU only", "cpu_only"), ("GPU read-only", "gpu_read_only"), ("write-combined", "write_combined"),
+           ("shared", "shared"), ("in no class", "no_class")]
+CLASS_KEYS = {name: key for name, key in CLASSES}
+# (key, header, width, precision) in the order the line has them.
+CLASS_FIELDS = [("copies", "copies", 7, 0), ("alive_mb", "aliveMB", 8, 0), ("refreshed_mb", "upMB", 7, 1),
+                ("refresh_ms", "upms", 6, 2), ("guard_faults", "faults", 7, 0), ("read_only_mb", "roMB", 6, 1),
+                ("watch_asked_mb", "wwMB", 7, 1), ("landed_mb", "backMB", 7, 1), ("fetched_mb", "fetchMB", 8, 1),
+                ("pieces", "pieces", 7, 0)]
+CLASS_COST_RE = re.compile(
+    r"(CPU only|GPU read-only|write-combined|shared|in no class): (?:none|" + NUM + r" copies " + NUM
+    + r" MB, up " + NUM + r" MB " + NUM + r" ms, " + NUM + r" faults, ro " + NUM + r" MB, ww " + NUM
+    + r" MB, back " + NUM + r"/" + NUM + r" MB " + NUM + r" pieces)")
+
 # The spike recorder's lines (crate vexport-gpu, host/spikes.rs, VEXPORT_SPIKES).
 SLOW_RE = re.compile(r"slow frame: " + NUM + r" ms \(median " + NUM + r" ms\) at " + NUM + r" s: (.*)$")
 SLOW_BEFORE_RE = re.compile(r"slow frame, the frame before it: " + NUM + r" ms: (.*)$")
@@ -171,6 +188,8 @@ def classify(target, msg):
             return "guards_alone"
         if msg.startswith("memory in blocks"):
             return "blocks"
+    elif target.endswith("::memclass") and msg.startswith(CLASS_COST_PREFIX):
+        return "class_cost"
     elif target.endswith("::behind") and msg.startswith("frames waited"):
         return "waited"
     elif target.endswith("::residency") and "since the start" in msg:
@@ -178,8 +197,20 @@ def classify(target, msg):
     return None
 
 
+def class_cost(msg):
+    """The numbers of a sync-cost line as {"cc_<class>_<field>": value}; a class written "none" is all zeros."""
+    out = {}
+    for m in CLASS_COST_RE.finditer(msg):
+        cls = CLASS_KEYS[m.group(1)]
+        for (key, _, _, _), value in zip(CLASS_FIELDS, m.groups()[1:]):
+            out["cc_%s_%s" % (cls, key)] = float(value) if value is not None else 0.0
+    return out
+
+
 def extract(kind, msg):
     """The numbers of one line as a dict of floats; the last group of each regex is the value."""
+    if kind == "class_cost":
+        return class_cost(msg)
     if kind == "frame":
         m = FRAME_RE.match(msg)
         out = {"fps": float(m.group(1)), "ms_frame": float(m.group(2))}
@@ -447,7 +478,19 @@ def analyse(path, attach="interval", slack=0.5, world_draws=1000, drop_fps=15.0,
             drops.append({"t": r["t"], "fps": r["fps"], "ms_frame": r["ms_frame"], "why": why,
                           "context": r["context"], "causes": drop_causes(r, med)})
     return {"summary": summary, "medians": med, "intervals": intervals, "drops": drops,
-            "slow": slow_summary(parsed["slow"], worst)}
+            "slow": slow_summary(parsed["slow"], worst), "class_cost": class_cost_medians(world)}
+
+
+def class_cost_medians(world):
+    """Per memory class, the world medians of the sync-cost line's figures: {class: {field: median}}, only the
+    classes some world interval has a line for (copies and alive MB as they were at each line, the rest per
+    frame)."""
+    out = {}
+    for _, cls in CLASSES:
+        row = {key: median(r.get("cc_%s_%s" % (cls, key)) for r in world) for key, _, _, _ in CLASS_FIELDS}
+        if any(v is not None for v in row.values()):
+            out[cls] = row
+    return out
 
 
 def slow_summary(slow, worst=5):
@@ -544,6 +587,17 @@ def render_text(rep, out, show_intervals=True):
               + "  " + CTX_SHORT.get(r["context"], r["context"]) + "\n")
         w("".join(" " + (fmt(med.get(k), wd, p) if k != "t" else "median".rjust(wd)) for _, k, wd, p in TABLE)
           + "\n\n")
+
+    cc = rep.get("class_cost") or {}
+    if cc:
+        w("Sync cost by the console's memory class (memclass.rs), world medians: copies alive and their MB now; "
+          "per frame refreshed MB and ms, guard faults, MB made read-only, MB write-watch asked, MB landed of MB "
+          "fetched in pieces\n")
+        w("%-15s" % "class" + "".join(h.rjust(wd + 1) for _, h, wd, _ in CLASS_FIELDS) + "\n")
+        for name, cls in CLASSES:
+            if cls in cc:
+                w("%-15s" % name + "".join(" " + fmt(cc[cls][k], wd, p) for k, _, wd, p in CLASS_FIELDS) + "\n")
+        w("\n")
 
     drops = rep["drops"]
     w("Drops: %d world intervals under the fps floor or over 1.5x the median ms/frame\n" % len(drops))

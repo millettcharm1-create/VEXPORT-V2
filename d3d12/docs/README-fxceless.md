@@ -134,7 +134,7 @@ Speed and memory:
 - Large title buffers get a copy in card memory, with shader writes found by hashing on the card.
 - Submissions can be sent ahead of the wait for the card (`VEXPORT_LATE_WAIT`), with a relay thread that lands results as the card finishes (`VEXPORT_RELAY`): in a first five-minute run the card's idle time behind the submitting thread fell from about 136 to 30 ms per frame.
 - Independent host-copy refreshes run in parallel by default on systems with at least four logical CPUs (`VEXPORT_WIDE_REFRESH=0` disables this; `=1` forces it). This targets the serial memory reads that previously cost about 45–50 ms per frame on the test run.
-- Title memory can be opened as a graphics heap so that buffers are used in place instead of copied (`VEXPORT_INPLACE`, first stage only; a probe confirmed the approach on the test GPU).
+- Title memory can be opened as a graphics heap so that buffers are used in place instead of copied (`VEXPORT_INPLACE`: 1, private committed windows; 2, also title buffers but big ones with a copy in card memory; off by default, as the card then reads title memory across the bus: 6.4 against 20.4 fps with renderer ports 1 and 5 on an RTX 5070 Ti; see `docs/unified_memory.md`).
 - The bindless texture queue no longer uploads stale views; the view table no longer grows without bound; the pipeline library is mapped instead of read into memory.
 - An intermittent device loss was traced to the pipeline library file being replaced while mapped; fixed.
 

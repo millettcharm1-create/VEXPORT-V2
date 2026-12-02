@@ -234,7 +234,9 @@ struct Buffers {
     scale: u32,
     pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
-    card: ID3D12Resource,
+    /// The buffer in the card's memory the box is copied from; none with `VEXPORT_UMA_COHERENT` on an integrated GPU
+    /// with cache-coherent memory (the box is copied from the upload buffer itself).
+    card: Option<ID3D12Resource>,
     turn: usize,
     fresh: bool,
     /// The card's buffer was copied into before (it is in the copy-source state;
@@ -250,7 +252,15 @@ impl Buffers {
         let (width, height) = size(scale);
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+        // With `VEXPORT_UMA_COHERENT` on an integrated GPU whose caches see the CPU's writes, the box is copied onto
+        // the swap chain's buffer straight from the upload buffer painted last (the same memory a buffer "in the card's
+        // memory" would be): no buffer of the card's and no copy into it. The one painted last is then read at every
+        // frame until the next is painted, so one upload buffer more keeps the one painted over read frames ago.
+        let straight = crate::placement::uma_coherent();
+        let uploads = (0..UPLOADS + usize::from(straight)).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+        if straight {
+            return Some(Buffers { format, scale, pitch, uploads, card: None, turn: 0, fresh: false, used: false });
+        }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -269,13 +279,13 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
+        Some(Buffers { format, scale, pitch, uploads, card: Some(card?), turn: 0, fresh: false, used: false })
     }
 
     fn write(&mut self, lines: &[String]) {
         let Some(colours) = colours(self.format) else { return };
         let picture = painted(lines, self.scale, colours, self.pitch as usize);
-        self.turn = (self.turn + 1) % UPLOADS;
+        self.turn = (self.turn + 1) % self.uploads.len();
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
         self.fresh = true;
@@ -564,15 +574,23 @@ impl Menu {
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                if std::mem::replace(&mut buffers.used, true) {
-                    list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            let fresh = std::mem::take(&mut buffers.fresh);
+            let source = match &buffers.card {
+                Some(card) => {
+                    if fresh {
+                        if std::mem::replace(&mut buffers.used, true) {
+                            list.ResourceBarrier(&[transition(card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        }
+                        list.CopyResource(card, &buffers.uploads[buffers.turn].0);
+                        list.ResourceBarrier(&[transition(card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    }
+                    card
                 }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            }
+                // (An upload buffer stays in the state copies read from.)
+                None => &buffers.uploads[buffers.turn].0,
+            };
             let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffers.card),
+                pResource: std::mem::transmute_copy(source),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {

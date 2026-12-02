@@ -69,6 +69,9 @@ pub(crate) struct Staging {
     /// fxceless #489): not for a video's picture planes, which the decoder
     /// writes through another view of the same pages.
     guard_view: bool,
+    /// Made again for a texture whose last staging buffer left it quiet
+    /// ([`quiet_restart`]; noted with the switch off too, for the count).
+    restarted: bool,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
     /// uploaded it, and whether one has uploaded it at all: a list records
@@ -117,6 +120,245 @@ struct Last {
     /// Looks behind the guard in a row (no write seen) that found the
     /// texture as it was ([`hash_backoff`]).
     quiet: u32,
+    /// The frame of the last hash of the texture's memory (any hash of a
+    /// refresh): what a look again in the same frame, with no write seen since,
+    /// would find unless the write came another way ([`blind_once`]).
+    hashed_in: Option<u64>,
+    /// A hash once found the texture changed although the guard saw no write
+    /// to it: a texture written another way, looked at as often as before
+    /// whatever [`blind_once`] says.
+    caught_blind: bool,
+}
+
+/// Why a refresh hashed a texture's memory (the hashes' split on the copies
+/// line, [`hash_why_line`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// The guard saw a write since the last check.
+    Seen,
+    /// No write seen; the texture is in its first [`HOT_FRAMES`] under the guard.
+    Start,
+    /// No write seen; hot after a hash found a change the guard did not see.
+    BlindHot,
+    /// No write seen; its turn (every eighth frame by its address).
+    Turn,
+    /// A one-shot decoration bake's exact refresh.
+    Exact,
+    /// Partly mapped, read around the pages that are not there.
+    Partial,
+    /// Not behind the guard (a video's planes, `VEXPORT_TEXTURE_GUARD=0`, memory the guard does not take).
+    Unguarded,
+}
+
+/// What a refresh of a texture behind the guard does once the guard answered
+/// ([`Last::look`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// Nothing to look at: no write seen, and neither hot nor its turn.
+    Pass,
+    /// Its look behind the guard came again in a frame that hashed it already, with no write seen since: left out
+    /// ([`blind_once`]).
+    Again,
+    /// Hashed, for this reason; `again`: in a frame that hashed it already with no write seen since (what
+    /// [`blind_once`] would leave out).
+    Hash { why: Why, again: bool },
+}
+
+/// The switches [`Last::look`] goes by, read once a refresh.
+#[derive(Clone, Copy)]
+struct Knobs {
+    /// [`hot_textures`].
+    hot: bool,
+    /// [`hash_backoff`]: after how many quiet looks, one turn in how many.
+    backoff: Option<(u32, u64)>,
+    /// [`blind_once`].
+    once_a_frame: bool,
+}
+
+/// A texture behind the guard is hashed every this many frames by its address
+/// when the guard sees no write to it.
+const HASH_EVERY: u64 = 8;
+
+impl Last {
+    /// The look behind the guard of the texture whose memory starts at `start`, in `frame`: the guard saw no write
+    /// since the last check (`unwritten`), or did. Starts the texture's hot frames at its first check. The rule of
+    /// [`Staging::refresh_timed`] as it was, and [`blind_once`] beside it.
+    fn look(&mut self, unwritten: bool, frame: u64, start: usize, exact: bool, knobs: Knobs) -> Look {
+        let turn = frame.wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY);
+        // A texture starts hot: one written that way from its first
+        // frames on changes before the hash has ever caught it.
+        if self.hot_until == 0 {
+            self.hot_until = frame + HOT_FRAMES;
+        }
+        let hot = knobs.hot && frame < self.hot_until;
+        // A quiet texture takes one of its turns in N ([`hash_backoff`]).
+        let skipped = turn
+            && !hot
+            && knobs.backoff.is_some_and(|(after, every)| turn_skipped(frame, start, self.quiet, after, every, HASH_EVERY));
+        if !exact && unwritten && (!turn || skipped) && !hot {
+            return Look::Pass;
+        }
+        if !unwritten {
+            self.quiet = 0;
+        }
+        let why = if exact {
+            Why::Exact
+        } else if !unwritten {
+            Why::Seen
+        } else if hot && self.caught_blind {
+            Why::BlindHot
+        } else if hot {
+            Why::Start
+        } else {
+            Why::Turn
+        };
+        let again = unwritten && !exact && !self.caught_blind && self.hashed_in == Some(frame);
+        if again && knobs.once_a_frame {
+            return Look::Again;
+        }
+        Look::Hash { why, again }
+    }
+
+    /// Whether a staging buffer let go with this state leaves its texture quiet: checked under the guard past its
+    /// hot frames, and never found changed by a way the guard does not see ([`quiet_restart`]).
+    fn left_quiet(&self, frame: u64) -> bool {
+        self.hot_until != 0 && frame >= self.hot_until && !self.caught_blind
+    }
+
+    /// The state a staging buffer starts with: as a texture never looked at, or, made again for a texture whose
+    /// last one left it quiet ([`quiet_restart`]), past its hot frames (`hot_until` 1: checked, and not hot).
+    fn starting(quiet: bool) -> Last {
+        Last { hot_until: u64::from(quiet), ..Last::default() }
+    }
+}
+
+/// Whether a look behind the guard at a texture whose memory the guard saw no write to since the frame's last hash
+/// of it is left out (`VEXPORT_TEXTURE_BLIND_ONCE`, `crate::policy::Strategy::TextureBlindOnceAFrame`).
+fn blind_once() -> bool {
+    crate::policy::on(crate::policy::Strategy::TextureBlindOnceAFrame)
+}
+
+/// Whether a staging buffer made again for a texture whose last one left it quiet starts past its hot frames
+/// (`VEXPORT_TEXTURE_QUIET_RESTART`, `crate::policy::Strategy::TextureQuietRestart`).
+fn quiet_restart() -> bool {
+    crate::policy::on(crate::policy::Strategy::TextureQuietRestart)
+}
+
+/// Title textures whose staging buffer was let go quiet ([`Last::left_quiet`]), by texture: the title memory it
+/// was read from, and its bytes. Taken out when the title releases the texture ([`forget`]); written under [`STAGING`]'s lock.
+static QUIET: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
+
+/// The staging buffer `s` of title texture `resource` leaves the table ([`STAGING`]'s lock held): noted in
+/// [`QUIET`] if it leaves its texture quiet, taken out if not. Not waited for: a buffer a refresh holds now is
+/// left as it was noted (none, at worst: the next one starts hot, as before).
+fn note_leaving(resource: usize, s: &Staging) {
+    if !s.guard_view {
+        return;
+    }
+    let Ok(last) = s.last.try_lock() else {
+        return;
+    };
+    let quiet = last.left_quiet(crate::frame::current());
+    drop(last);
+    let mut map = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if quiet {
+        map.insert(resource, (s.memory as usize, s.read));
+    } else {
+        map.remove(&resource);
+    }
+}
+
+/// Whether title texture `resource`, `read` bytes of its memory at `memory`, had a staging buffer let go quiet
+/// ([`QUIET`]) that read the same memory, or more of it.
+fn left_quiet(resource: usize, memory: usize, read: usize) -> bool {
+    QUIET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&resource))
+        .is_some_and(|&(at, len)| at == memory && read <= len)
+}
+
+/// Since the last copies line ([`hash_why_line`]), in bytes: hashed by [`Why`] (7), of them found changed by
+/// [`Why`] (7); hashed again in a frame with no write seen since (what [`blind_once`] leaves out; left out when
+/// it is on), changes such a hash found (what it would have shown a frame or a turn later), looks left out by
+/// it; staging buffers made again quiet ([`quiet_restart`]: started past their hot frames, or with it off would
+/// have), and the bytes of their hashes in their hot frames (`Why::Start`); and the microseconds of the hashes.
+#[cfg(feature = "diagnostics")]
+static HASH_WHY: [std::sync::atomic::AtomicU64; 21] = [const { std::sync::atomic::AtomicU64::new(0) }; 21];
+
+#[cfg(feature = "diagnostics")]
+mod why_at {
+    pub(super) const CHANGED: usize = 7;
+    pub(super) const AGAIN: usize = 14;
+    pub(super) const AGAIN_CHANGED: usize = 15;
+    pub(super) const AGAIN_LEFT: usize = 16;
+    pub(super) const RESTARTED: usize = 17;
+    pub(super) const RESTARTED_START: usize = 18;
+    pub(super) const RESTARTED_QUIET: usize = 19;
+    pub(super) const US: usize = 20;
+}
+
+/// A hash of `bytes` for `why`, `again` as [`Look::Hash`] says, of a staging buffer made again quiet
+/// (`restarted`), that found the texture `changed` in `us` microseconds: counted ([`HASH_WHY`]).
+#[cfg(feature = "diagnostics")]
+fn hash_counted(why: Why, again: bool, restarted: bool, bytes: usize, changed: bool, us: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let bytes = bytes as u64;
+    HASH_WHY[why as usize].fetch_add(bytes, Relaxed);
+    if changed {
+        HASH_WHY[why_at::CHANGED + why as usize].fetch_add(bytes, Relaxed);
+    }
+    if again {
+        HASH_WHY[why_at::AGAIN].fetch_add(bytes, Relaxed);
+        if changed {
+            HASH_WHY[why_at::AGAIN_CHANGED].fetch_add(1, Relaxed);
+        }
+    }
+    if restarted && why == Why::Start {
+        HASH_WHY[why_at::RESTARTED_START].fetch_add(bytes, Relaxed);
+    }
+    HASH_WHY[why_at::US].fetch_add(us, Relaxed);
+}
+
+/// For the copies line, appended: the textures' hashes by why, what [`blind_once`] and [`quiet_restart`] leave
+/// out or would, a frame's worth over `frames`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn hash_why_line(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c: Vec<f64> = HASH_WHY.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
+    let mb = |v: f64| v / 1e6;
+    format!(
+        "; textures hashed by why (MB, of them changed): write seen {:.1} ({:.1}), first frames {:.1} ({:.1}), hot after a change \
+         unseen {:.1} ({:.1}), turn {:.1} ({:.1}), exact {:.1} ({:.1}), partly mapped {:.1} ({:.1}), unguarded {:.1} ({:.1}); hashing \
+         {:.2} ms; again in a frame with no write seen {:.1} MB, {:.2} changes found so, {:.0} looks left out \
+         (VEXPORT_TEXTURE_BLIND_ONCE is {}); staging buffers made again quiet {:.1}, {:.1} MB hashed in their first frames, \
+         {:.1} started past them (VEXPORT_TEXTURE_QUIET_RESTART is {})",
+        mb(c[Why::Seen as usize]),
+        mb(c[why_at::CHANGED + Why::Seen as usize]),
+        mb(c[Why::Start as usize]),
+        mb(c[why_at::CHANGED + Why::Start as usize]),
+        mb(c[Why::BlindHot as usize]),
+        mb(c[why_at::CHANGED + Why::BlindHot as usize]),
+        mb(c[Why::Turn as usize]),
+        mb(c[why_at::CHANGED + Why::Turn as usize]),
+        mb(c[Why::Exact as usize]),
+        mb(c[why_at::CHANGED + Why::Exact as usize]),
+        mb(c[Why::Partial as usize]),
+        mb(c[why_at::CHANGED + Why::Partial as usize]),
+        mb(c[Why::Unguarded as usize]),
+        mb(c[why_at::CHANGED + Why::Unguarded as usize]),
+        c[why_at::US] / 1e3,
+        mb(c[why_at::AGAIN]),
+        c[why_at::AGAIN_CHANGED],
+        c[why_at::AGAIN_LEFT],
+        if blind_once() { "on" } else { "off" },
+        c[why_at::RESTARTED],
+        mb(c[why_at::RESTARTED_START]),
+        c[why_at::RESTARTED_QUIET],
+        if quiet_restart() { "on" } else { "off" },
+    )
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -442,6 +684,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     ) else {
         return false;
     };
+    // A copy placed over title memory (`VEXPORT_INPLACE_TEXTURES`; one with an
+    // aliasing view when it was made is not) is not written: the copy would
+    // write the other texture's texels into title memory. It shows what that
+    // memory holds.
+    if crate::inplace::level() > 0 && crate::inplace::is_texture_in_place(to) {
+        return false;
+    }
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
@@ -837,19 +1086,25 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+    let usual_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+    // Sooner under pressure with `VEXPORT_PC_BUDGET` (`crate::residency::budget`).
+    let idle_ms = crate::residency::budget::idle_ms(usual_ms);
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+    map.retain(|&resource, s| {
+        let used = s.used.load(Relaxed);
+        let keep = Arc::strong_count(s) > 1 || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
         if !keep {
+            note_leaving(resource, s);
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
+            if idle_ms < usual_ms && !crate::host::long_ago(used, usual_ms, IDLE_FRAMES) {
+                crate::residency::budget::let_go_sooner(crate::residency::budget::SOONER_STAGING, s.bytes);
+            }
         }
         keep
     });
@@ -1003,6 +1258,11 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
+    // (Under the table's lock, as it is noted: a texture made later at this
+    // address starts hot.)
+    if let Some(quiet) = QUIET.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        quiet.remove(&resource);
+    }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
@@ -1138,6 +1398,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
+    // Placed over its title memory (`VEXPORT_INPLACE_TEXTURES`): the card reads
+    // the title's bytes, nothing to stage or upload.
+    if copy.in_place() {
+        return;
+    }
     let texture = &copy.texture;
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
@@ -1675,6 +1940,12 @@ impl Drop for Claimed {
 pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    // Placed over title memory (`VEXPORT_INPLACE_TEXTURES`): what the title's
+    // copy does not write is what its memory holds, as on the console, and
+    // zeros would be written into that memory.
+    if d.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR {
+        return;
+    }
     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
     let count = u32::from(d.MipLevels) * layers;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
@@ -1957,34 +2228,33 @@ impl Staging {
         let mut blind = false;
         // The guard saw a write since the last check ([`partial_written`]).
         let mut seen = false;
+        // Why the texture is hashed, and whether in a frame that hashed it
+        // already with no write seen since ([`Look::Hash`]).
+        let (mut why, mut again) = (if exact { Why::Exact } else { Why::Unguarded }, false);
         if !alone
             && self.guard_view
             && *GUARD.get_or_init(|| std::env::var_os("VEXPORT_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
-            let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
-            if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
-            }
-            let hot = hot_textures() && frame < last.hot_until;
-            // A quiet texture takes one of its turns in N ([`hash_backoff`]).
-            let skipped = turn
-                && !hot
-                && hash_backoff()
-                && turn_skipped(frame, start, last.quiet, backoff_after(), backoff_every(), HASH_EVERY);
-            if !exact && unwritten && (!turn || skipped) && !hot {
-                return 0;
-            }
-            if !unwritten {
-                last.quiet = 0;
+            let knobs = Knobs {
+                hot: hot_textures(),
+                backoff: hash_backoff().then(|| (backoff_after(), backoff_every())),
+                once_a_frame: blind_once(),
+            };
+            match last.look(unwritten, crate::frame::current(), start, exact, knobs) {
+                Look::Pass => return 0,
+                Look::Again => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        HASH_WHY[why_at::AGAIN].fetch_add(size as u64, Relaxed);
+                        HASH_WHY[why_at::AGAIN_LEFT].fetch_add(1, Relaxed);
+                    }
+                    return 0;
+                }
+                Look::Hash { why: w, again: a } => (why, again) = (w, a),
             }
             blind = unwritten;
             seen = !unwritten && partial_written();
@@ -1992,11 +2262,25 @@ impl Staging {
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
             last.quiet = 0;
+            if blind {
+                last.caught_blind = true;
+            }
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + blind_hot_frames();
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHot, 1);
             }
+        };
+        // A hash of the texture's memory taken now, for `why`, that found it
+        // `changed`, begun at `began`: noted for a look again in the frame
+        // ([`blind_once`]), and counted ([`hash_counted`]).
+        let restarted = self.restarted;
+        let hashed = |last: &mut Last, why: Why, changed: bool, began: std::time::Instant| {
+            last.hashed_in = Some(crate::frame::current());
+            #[cfg(feature = "diagnostics")]
+            hash_counted(why, again, restarted, size, changed, began.elapsed().as_micros() as u64);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (why, again, restarted, changed, began);
         };
         // From here on the texture's memory may be read in place. Held until
         // that read is done: the runtime changes what title memory shows
@@ -2038,6 +2322,7 @@ impl Staging {
             last.quiet = 0;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            let began = std::time::Instant::now();
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
@@ -2051,6 +2336,7 @@ impl Staging {
                 self.detile(read);
                 true
             });
+            hashed(last, if exact { Why::Exact } else { Why::Partial }, changed, began);
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -2062,6 +2348,7 @@ impl Staging {
         }
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
+                let began = std::time::Instant::now();
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -2069,9 +2356,11 @@ impl Staging {
                     if blind {
                         last.quiet = last.quiet.saturating_add(1);
                     }
+                    hashed(last, why, false, began);
                     return size;
                 }
                 last.hash = Some(hash);
+                hashed(last, why, true, began);
                 found_blind(last);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -2082,6 +2371,7 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        let began = std::time::Instant::now();
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -2089,9 +2379,11 @@ impl Staging {
             if blind {
                 last.quiet = last.quiet.saturating_add(1);
             }
+            hashed(last, why, false, began);
             return size;
         }
         last.hash = Some(hash);
+        hashed(last, why, true, began);
         found_blind(last);
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
@@ -2230,8 +2522,10 @@ impl Staging {
 /// anew.
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
+    if let Some(map) = map.as_mut()
+        && let Some(old) = map.remove(&(resource as usize))
+    {
+        note_leaving(resource as usize, &old);
     }
 }
 
@@ -2387,6 +2681,10 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
+    // A copy placed over title memory (`VEXPORT_INPLACE_TEXTURES`) is that memory.
+    if copy.in_place() {
+        return true;
+    }
     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
@@ -2598,6 +2896,10 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+    // A copy placed over title memory has none ([`upload_from`]).
+    if copy.in_place() {
+        return None;
+    }
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
@@ -2685,6 +2987,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             let speculative = PICKING.get().is_some() && !BAKING.get();
             if crate::residency::upload_refused()
                 || (speculative && !crate::residency::allow_staging_growth(false))
+                || (speculative && !crate::residency::budget::admit_staging_growth(total))
             {
                 crate::residency::note_staging_deferred();
                 return None;
@@ -2700,6 +3003,22 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         }
     };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
+    // Made again for a texture whose last staging buffer left it quiet: it
+    // starts past its hot frames with the switch ([`quiet_restart`]).
+    // (One it takes the place of, for another host copy or more levels, leaves
+    // first.)
+    if let Some(old) = map.get(&(resource as usize)) {
+        note_leaving(resource as usize, old);
+    }
+    let restarted = guard_view && left_quiet(resource as usize, memory as usize, read);
+    #[cfg(feature = "diagnostics")]
+    if restarted {
+        use std::sync::atomic::Ordering::Relaxed;
+        HASH_WHY[why_at::RESTARTED].fetch_add(1, Relaxed);
+        if quiet_restart() {
+            HASH_WHY[why_at::RESTARTED_QUIET].fetch_add(1, Relaxed);
+        }
+    }
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
@@ -2722,7 +3041,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         bytes: total,
         memory,
         guard_view,
-        last: Mutex::default(),
+        restarted,
+        last: Mutex::new(Last::starting(restarted && quiet_restart())),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
@@ -3566,5 +3886,284 @@ mod partial_tests {
         assert!(!partial_due(Some(100), 101, false));
         assert!(!partial_due(Some(100), 129, false));
         assert!(partial_due(Some(100), 130, false));
+    }
+}
+
+#[cfg(test)]
+mod blind_once_tests {
+    use super::{HASH_EVERY, HOT_FRAMES, Knobs, Last, Look, Why, digest, turn_skipped};
+
+    const OFF: Knobs = Knobs { hot: true, backoff: None, once_a_frame: false };
+    const ON: Knobs = Knobs { hot: true, backoff: None, once_a_frame: true };
+
+    /// A texture looked at once in `frame` (its first check: the guard has
+    /// nothing to say yet, so it counts as written) and hashed then.
+    fn looked_at(frame: u64, start: usize, knobs: Knobs) -> Last {
+        let mut last = Last::default();
+        assert_eq!(last.look(false, frame, start, false, knobs), Look::Hash { why: Why::Seen, again: false });
+        last.hashed_in = Some(frame);
+        last
+    }
+
+    /// The rule as it was before `Last::look`: whether the texture is hashed.
+    fn hashed_before(last: &mut Last, unwritten: bool, frame: u64, start: usize, exact: bool, knobs: Knobs) -> bool {
+        let turn = frame.wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY);
+        if last.hot_until == 0 {
+            last.hot_until = frame + HOT_FRAMES;
+        }
+        let hot = knobs.hot && frame < last.hot_until;
+        let skipped = turn
+            && !hot
+            && knobs.backoff.is_some_and(|(after, every)| turn_skipped(frame, start, last.quiet, after, every, HASH_EVERY));
+        if !exact && unwritten && (!turn || skipped) && !hot {
+            return false;
+        }
+        if !unwritten {
+            last.quiet = 0;
+        }
+        true
+    }
+
+    /// With the switch off a refresh hashes exactly where it did before, whatever the texture's state.
+    #[test]
+    fn with_the_switch_off_the_rule_is_as_it_was() {
+        let mut n = 0u32;
+        for start in [0usize, 0x1_0000, 0x5_0000, 0x7ff3_0000] {
+            for hot in [false, true] {
+                for backoff in [None, Some((4u32, 16u64))] {
+                    for hot_until in [0u64, 1, 50, 2000] {
+                        for quiet in [0u32, 3, 9] {
+                            for caught_blind in [false, true] {
+                                for frame in 0..300u64 {
+                                    for unwritten in [false, true] {
+                                        for exact in [false, true] {
+                                            let knobs = Knobs { hot, backoff, once_a_frame: false };
+                                            let mut now_state =
+                                                Last { hot_until, quiet, caught_blind, hashed_in: Some(frame), ..Last::default() };
+                                            let mut then_state = Last { hot_until, quiet, ..Last::default() };
+                                            let now = now_state.look(unwritten, frame, start, exact, knobs) != Look::Pass;
+                                            let then = hashed_before(&mut then_state, unwritten, frame, start, exact, knobs);
+                                            assert_eq!(now, then, "{start:#x} {hot} {backoff:?} {hot_until} {quiet} {frame} {unwritten} {exact}");
+                                            assert_eq!((now_state.hot_until, now_state.quiet), (then_state.hot_until, then_state.quiet));
+                                            n += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n > 100_000);
+    }
+
+    /// A write the guard sees is hashed at the next refresh, in the same frame
+    /// as an earlier hash or not, with the switch or without.
+    #[test]
+    fn a_write_the_guard_sees_is_always_hashed() {
+        for knobs in [OFF, ON] {
+            let mut last = looked_at(10, 0x3_0000, knobs);
+            for _ in 0..4 {
+                assert_eq!(last.look(false, 10, 0x3_0000, false, knobs), Look::Hash { why: Why::Seen, again: false });
+                last.hashed_in = Some(10);
+            }
+        }
+    }
+
+    /// In its first frames a texture is hashed at every refresh without the
+    /// switch, and at the first of each frame with it; the next frame it is
+    /// hashed again. Past them, at its turns, once in the frame.
+    #[test]
+    fn a_look_again_in_the_frame_is_left_out_with_the_switch() {
+        let start = 0x3_0000;
+        let mut off = looked_at(10, start, OFF);
+        let mut on = looked_at(10, start, ON);
+        for _ in 0..3 {
+            assert_eq!(off.look(true, 10, start, false, OFF), Look::Hash { why: Why::Start, again: true });
+            assert_eq!(on.look(true, 10, start, false, ON), Look::Again);
+        }
+        assert_eq!(on.look(true, 11, start, false, ON), Look::Hash { why: Why::Start, again: false });
+        on.hashed_in = Some(11);
+        assert_eq!(on.look(true, 11, start, false, ON), Look::Again);
+        let turn = (200..208u64).find(|f| f.wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY)).unwrap();
+        assert_eq!(on.look(true, turn - 1, start, false, ON), Look::Pass);
+        assert_eq!(on.look(true, turn, start, false, ON), Look::Hash { why: Why::Turn, again: false });
+        on.hashed_in = Some(turn);
+        assert_eq!(on.look(true, turn, start, false, ON), Look::Again);
+        // An exact refresh (a bake) is hashed whatever came before it.
+        assert_eq!(on.look(true, turn, start, true, ON), Look::Hash { why: Why::Exact, again: false });
+    }
+
+    /// A texture a hash once found changed with no write seen (a video's ring)
+    /// is hashed at every refresh, with the switch too.
+    #[test]
+    fn a_texture_caught_changing_unseen_is_hashed_at_every_refresh() {
+        let mut last = looked_at(10, 0, ON);
+        last.caught_blind = true;
+        last.hot_until = 10 + 1024;
+        for _ in 0..4 {
+            assert_eq!(last.look(true, 12, 0, false, ON), Look::Hash { why: Why::BlindHot, again: false });
+            last.hashed_in = Some(12);
+        }
+    }
+
+    /// A staging buffer leaves its texture quiet only past its hot frames and
+    /// never caught changing unseen; one made again so starts past them, and
+    /// its first refresh still hashes it whole.
+    #[test]
+    fn a_texture_made_again_quiet_starts_past_its_hot_frames() {
+        let mut last = Last::default();
+        assert!(!last.left_quiet(1000), "never checked under the guard");
+        let _ = last.look(false, 100, 0x2_0000, false, OFF);
+        assert!(!last.left_quiet(100 + HOT_FRAMES - 1));
+        assert!(last.left_quiet(100 + HOT_FRAMES));
+        last.caught_blind = true;
+        assert!(!last.left_quiet(100 + HOT_FRAMES));
+
+        let start = 0x2_0000;
+        let off_turn = (300..308u64).find(|f| !f.wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY)).unwrap();
+        for (quiet, after) in [(false, Look::Hash { why: Why::Start, again: false }), (true, Look::Pass)] {
+            let mut last = Last::starting(quiet);
+            // The first refresh: nothing asked before, so it counts as written.
+            assert_eq!(last.look(false, off_turn, start, false, OFF), Look::Hash { why: Why::Seen, again: false });
+            last.hashed_in = Some(off_turn);
+            last.asked = 1;
+            assert_eq!(last.look(true, off_turn + 1, start, false, OFF), after, "quiet {quiet}");
+        }
+    }
+
+    /// A small pseudo-random sequence (made up here: no game data).
+    struct Dice(u64);
+    impl Dice {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// What [`simulate`] did: bytes hashed, hashes, staging buffers made again, and the hashing time.
+    #[derive(Debug, Default)]
+    struct Run {
+        hashed: u64,
+        hashes: u64,
+        made: u64,
+        took: std::time::Duration,
+    }
+
+    /// How [`simulate`] runs: textures of `size` bytes each, behind the guard,
+    /// each refreshed at `checks` lists a frame for `frames` frames; `writes` of
+    /// them written a frame between two lists (the guard sees each), `remade` of
+    /// them let go and made again a frame.
+    struct World {
+        textures: usize,
+        size: usize,
+        frames: u64,
+        checks: usize,
+        writes: usize,
+        remade: usize,
+    }
+
+    /// The refreshes of a [`World`] as `Staging::refresh_timed` does them with
+    /// the guard's answer. With `verify`, after every refresh the texture's
+    /// last hash is that of its memory as it is: what the staging buffer holds
+    /// is what the title wrote, before the next list samples it.
+    fn simulate(w: &World, knobs: Knobs, quiet_restart: bool, verify: bool) -> Run {
+        let mut dice = Dice(0x5eed);
+        let mut memory: Vec<Vec<u8>> =
+            (0..w.textures).map(|t| (0..w.size).map(|i| (i * 31 + t * 7) as u8).collect()).collect();
+        // Every texture had a staging buffer for a while and is quiet, as in a
+        // world already streamed in.
+        let mut lasts: Vec<Last> = (0..w.textures).map(|_| Last::starting(true)).collect();
+        // A write the guard saw since the texture's last check.
+        let mut written = vec![true; w.textures];
+        let mut run = Run::default();
+        for frame in 1..=w.frames {
+            for _ in 0..w.remade {
+                let t = dice.below(w.textures as u64) as usize;
+                let quiet = lasts[t].left_quiet(frame);
+                lasts[t] = Last::starting(quiet && quiet_restart);
+                written[t] = true;
+                run.made += 1;
+            }
+            for check in 0..w.checks {
+                // Writes come between the lists.
+                if check > 0 {
+                    for _ in 0..w.writes / (w.checks - 1).max(1) {
+                        let t = dice.below(w.textures as u64) as usize;
+                        let at = dice.below(w.size as u64) as usize;
+                        memory[t][at] = memory[t][at].wrapping_add(1 + dice.below(250) as u8);
+                        written[t] = true;
+                    }
+                }
+                for t in 0..w.textures {
+                    let last = &mut lasts[t];
+                    let unwritten = last.asked != 0 && !written[t];
+                    last.asked = 1;
+                    written[t] = false;
+                    if let Look::Hash { .. } = last.look(unwritten, frame, t << 16, false, knobs) {
+                        let began = std::time::Instant::now();
+                        let hash = digest(&memory[t]);
+                        run.took += began.elapsed();
+                        run.hashed += w.size as u64;
+                        run.hashes += 1;
+                        last.hashed_in = Some(frame);
+                        if last.hash == Some(hash) {
+                            last.quiet = last.quiet.saturating_add(u32::from(unwritten));
+                        } else {
+                            last.hash = Some(hash);
+                            last.quiet = 0;
+                        }
+                    }
+                    if verify {
+                        assert_eq!(last.hash, Some(digest(&memory[t])), "texture {t} in frame {frame}, list {check}");
+                    }
+                }
+            }
+        }
+        run
+    }
+
+    /// Every write the guard sees is in the staging buffer before the next
+    /// list, with the switches and without; with them fewer bytes are hashed.
+    #[test]
+    fn every_seen_write_is_taken_before_the_next_list() {
+        let w = World { textures: 64, size: 4096, frames: 200, checks: 4, writes: 12, remade: 2 };
+        let base = simulate(&w, OFF, false, true);
+        let once = simulate(&w, ON, false, true);
+        let quiet = simulate(&w, OFF, true, true);
+        let both = simulate(&w, ON, true, true);
+        assert!(base.made > 0);
+        assert!(once.hashed < base.hashed, "{once:?} {base:?}");
+        assert!(quiet.hashed < base.hashed, "{quiet:?} {base:?}");
+        assert!(both.hashed <= once.hashed.min(quiet.hashed), "{both:?}");
+    }
+
+    /// The hashing a frame of textures behind the guard costs, the switches on
+    /// and off, in a world near the gameplay line's: 3,000 textures of 64 KiB
+    /// sampled by three lists a frame, 30 written a frame, 12 made again a
+    /// frame (`cargo test --release -p vexport-gpu blind_once_saves_hashes_bench
+    /// -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn blind_once_saves_hashes_bench() {
+        let w = World { textures: 3000, size: 64 << 10, frames: 256, checks: 3, writes: 30, remade: 12 };
+        for (name, knobs, quiet) in [
+            ("both off", OFF, false),
+            ("VEXPORT_TEXTURE_BLIND_ONCE", ON, false),
+            ("VEXPORT_TEXTURE_QUIET_RESTART", OFF, true),
+            ("both on", ON, true),
+        ] {
+            let began = std::time::Instant::now();
+            let run = simulate(&w, knobs, quiet, false);
+            let frames = w.frames as f64;
+            println!(
+                "{name}: {:.1} MB hashed a frame in {:.0} hashes, {:.2} ms a frame hashing ({:.2} ms a frame in all, one thread)",
+                run.hashed as f64 / 1e6 / frames,
+                run.hashes as f64 / frames,
+                run.took.as_secs_f64() * 1e3 / frames,
+                began.elapsed().as_secs_f64() * 1e3 / frames
+            );
+        }
     }
 }

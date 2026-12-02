@@ -89,8 +89,22 @@ def copystat(sec, faults=1500, free=4000):
     ])
 
 
-def build_log(fast=False):
-    """Frame lines at 5 s (menu), 10..35 s (world); drops at 25 s (guard waits) and 35 s (memory)."""
+def sync_cost(sec, shared_up=12.0, faults=40, no_class=False):
+    """The sync cost by the console's class (memclass.rs), as the host writes it once a frame line: made-up
+    numbers, CPU-only memory with nothing counted."""
+    msg = ("sync cost by the console's class per frame (memclass.rs; up refreshed, ro made read-only, ww write-watch "
+           "asked, back landed/fetched): CPU only: none; GPU read-only: 3 copies 38 MB, up 0.5 MB 0.04 ms, 2 faults, "
+           "ro 0.1 MB, ww 4.0 MB, back 0.0/0.0 MB 0 pieces; write-combined: 20 copies 900 MB, up 3.0 MB 0.30 ms, "
+           "10 faults, ro 0.0 MB, ww 50.0 MB, back 0.2/1.5 MB 3 pieces; shared: 120 copies 2400 MB, up %.1f MB "
+           "1.50 ms, %d faults, ro 2.5 MB, ww 300.0 MB, back 6.0/40.0 MB 90 pieces" % (shared_up, faults))
+    if no_class:
+        msg += "; in no class: 1 copies 4 MB, up 0.1 MB 0.01 ms, 0 faults, ro 0.0 MB, ww 0.0 MB, back 0.0/0.0 MB 0 pieces"
+    return line(sec, "vexport_gpu::memclass", msg)
+
+
+def build_log(fast=False, extra=None):
+    """Frame lines at 5 s (menu), 10..35 s (world); drops at 25 s (guard waits) and 35 s (memory). `extra(t)`: more
+    lines written after each frame line's copystat block."""
     out = [line(0.0, "vexport_loader::tls", "static TLS redirected index=12")]
     looks = 0
     under = 0
@@ -122,6 +136,8 @@ def build_log(fast=False):
             out.append("Vexport: player context: InVehicle at 19.50 s (speed 12.0 m/s)\n")
         out.append(frame(t, fps, ms, draws))
         out.append(copystat(t + 0.001, **cover))
+        if extra:
+            out.append(extra(t))
         out.append(line(t + 0.002, "vexport_gpu::host", "unrelated line with 99.0 fps, in the middle", "WARN"))
         prev = t + 0.002
     return "".join(out)
@@ -295,6 +311,56 @@ class FrametimeReportTest(unittest.TestCase):
         self.assertIn("compare", doc)
         r = subprocess.run([sys.executable, "-I", script], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
+
+    def test_class_cost(self):
+        """The sync cost by class: parsed per class ("none" is zeros), attached to its frame line, world medians
+        per class (the menu line left out), a table in the text output and the JSON."""
+        ups = {5.0: 99.0, 10.0: 10.0, 15.0: 12.0, 20.0: 12.0, 25.0: 30.0, 30.0: 14.0, 35.0: 16.0}
+        text = build_log(extra=lambda t: sync_cost(t + 0.003, shared_up=ups[t], faults=int(ups[t]) * 4,
+                                                   no_class=t == 30.0))
+        path = self.write("classes.log", text)
+        parsed = F.parse_log(path)
+        costs = [v for _, k, v in parsed["companions"] if k == "class_cost"]
+        self.assertEqual(len(costs), 7)
+        first = costs[1]
+        self.assertEqual(first["cc_cpu_only_copies"], 0.0)
+        self.assertEqual(first["cc_cpu_only_refresh_ms"], 0.0)
+        self.assertEqual(first["cc_gpu_read_only_alive_mb"], 38.0)
+        self.assertEqual(first["cc_write_combined_fetched_mb"], 1.5)
+        self.assertEqual(first["cc_shared_refreshed_mb"], 10.0)
+        self.assertEqual(first["cc_shared_refresh_ms"], 1.5)
+        self.assertEqual(first["cc_shared_guard_faults"], 40.0)
+        self.assertEqual(first["cc_shared_watch_asked_mb"], 300.0)
+        self.assertEqual(first["cc_shared_landed_mb"], 6.0)
+        self.assertEqual(first["cc_shared_pieces"], 90.0)
+        self.assertNotIn("cc_no_class_copies", first)
+        self.assertEqual(costs[5]["cc_no_class_alive_mb"], 4.0)
+        rep = F.analyse(path)
+        cc = rep["class_cost"]
+        # World intervals 10..35 s: shared refreshed 10, 12, 12, 30, 14, 16 -> median 13; the menu's 99 left out.
+        self.assertAlmostEqual(cc["shared"]["refreshed_mb"], 13.0)
+        self.assertAlmostEqual(cc["shared"]["guard_faults"], 52.0)
+        self.assertEqual(cc["cpu_only"]["copies"], 0.0)
+        self.assertEqual(cc["write_combined"]["read_only_mb"], 0.0)
+        self.assertEqual(cc["gpu_read_only"]["watch_asked_mb"], 4.0)
+        # In no class in one world interval only: its median is of that one.
+        self.assertEqual(cc["no_class"]["copies"], 1.0)
+        out = io.StringIO()
+        F.render_text(rep, out, show_intervals=False)
+        text = out.getvalue()
+        self.assertIn("Sync cost by the console's memory class (memclass.rs), world medians", text)
+        rows = {r.split("  ")[0]: r.split() for r in text.splitlines() if r.startswith(("CPU only", "shared "))}
+        self.assertEqual(rows["shared"][1:5], ["120", "2400", "13.0", "1.50"])
+        self.assertEqual(rows["CPU only"][2], "0")
+        text.encode("ascii")
+        # A log without the line: no class figures, no table.
+        plain = F.analyse(self.log)
+        self.assertEqual(plain["class_cost"], {})
+        out = io.StringIO()
+        F.render_text(plain, out, show_intervals=False)
+        self.assertNotIn("Sync cost", out.getvalue())
+        doc = json.loads(json.dumps(F._jsonable(rep)))
+        self.assertAlmostEqual(doc["class_cost"]["shared"]["refreshed_mb"], 13.0)
 
     def test_slow_frames(self):
         """The spike recorder's lines (synthetic numbers): parts with commas in their names, MB and counts beside

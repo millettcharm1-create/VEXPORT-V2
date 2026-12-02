@@ -132,7 +132,11 @@ impl Small {
     const fn new(kind: usize) -> Small {
         Small {
             kind,
-            pool: Mutex::new(Pool::with_block(KEPT, BLOCK_SMALL)),
+            pool: Mutex::new(Pool::with_block(KEPT, BLOCK_SMALL).counted(if kind == UPLOAD {
+                super::COUNTED_UPLOAD
+            } else {
+                super::COUNTED_SHARED
+            })),
             back: Mutex::new(Vec::new()),
             held: AtomicU64::new(0),
             waiting: AtomicU64::new(0),

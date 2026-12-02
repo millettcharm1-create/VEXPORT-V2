@@ -160,7 +160,9 @@ pub(super) fn record(
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
     let mut total = 0;
-    for (shadow, _) in dirty {
+    // (Not of a copy whose card side the CPU maps, `VEXPORT_WC_IN_BAR`: what its refreshes took is on the card
+    // already, written straight, and what is sent of it is not told apart from that here.)
+    for (shadow, _) in dirty.iter().filter(|(s, _)| !s.in_bar()) {
         for taken in noted.remove(&shadow.id()).unwrap_or_default() {
             total += 2 * taken.was.len();
             if total <= MOST {

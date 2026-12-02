@@ -1,0 +1,427 @@
+# Unified memory: what the console has, what a PC has, and how Vexport bridges them
+
+Written 2026-12-01. Sources are listed at the end; measurements are from this repository's own runs (session
+names in `play-MMDD-HHMMSS` form, Series X profile, RTX 5070 Ti, 32 GB, unless said otherwise).
+
+## What "unified memory" means on the console
+
+The Xbox Series X has one pool of memory, 16 GB of GDDR6 on a 320-bit bus, that the CPU and the GPU both reach
+through the same addresses. It is not uniform in speed: 10 GB are reached at 560 GB/s and 6 GB at 336 GB/s,
+because the board mixes GDDR6 chips of two densities. The system keeps part of the slower 6 GB; a title gets
+13.5 GB (10 + 3.5). Series S titles get about 8 GB.
+
+What makes it "unified" is not the speed but that there is one copy of every byte. A buffer the CPU fills is the
+buffer the GPU draws from; a result a shader writes is the memory the CPU reads next. Nothing is copied between
+the two processors, and nothing has to be told that something changed.
+
+The console still lets a title say how each block will be used, when it asks for it (`XMemVirtualAlloc`): the
+CPU's caching (cached, uncached, write-combined) and the GPU's access (none, read-only, read-write). That is the
+console's own classification of its one memory, and `crate::memclass` keeps it for every block (see
+[`memclass.rs`](../d3d12/crates/vexport-gpu/src/memclass.rs)).
+
+## What a PC has instead
+
+A PC with a discrete card has two memories joined by PCIe:
+
+| | Where | Fast for | Slow for |
+|---|---|---|---|
+| System RAM (DDR5) | on the motherboard | the CPU (cached) | the GPU: every read crosses PCIe (~25-32 GB/s each way on 4.0 x16) |
+| VRAM (GDDR7 on an RTX 5070 Ti) | on the card | the GPU (~900 GB/s) | the CPU: reads are uncached, one bus round trip each |
+
+D3D12 exposes the PC's memories as heaps:
+
+- `DEFAULT`: VRAM, GPU only.
+- `UPLOAD` / `READBACK`: system RAM the CPU maps (write-combined / cached), for transfers.
+- `CUSTOM` with memory pool L0: system RAM the GPU reads and writes over the bus.
+- `GPU_UPLOAD` (Agility SDK 1.710+, `D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`): VRAM the CPU maps
+  and writes directly. Needs Resizable BAR (the whole VRAM visible to the CPU). It is uncached for the CPU: write
+  only, never read.
+
+An integrated GPU (`D3D12_FEATURE_ARCHITECTURE1::UMA`) does have one memory, like the console; with
+`CacheCoherentUMA` the CPU's caches see the GPU's writes too. Vexport asks this once (`crate::placement`) and
+skips card-side copies there. On a discrete card there is no switch that makes the two memories one.
+
+## Why "real" unified memory cannot be built on a discrete card
+
+1. **Title memory in system RAM, read by the GPU in place.** Possible (`OpenExistingHeapFromAddress`, renderer
+   ports 1 and 5, `-InPlaceHeap`), but the GPU then reads over PCIe. Measured: 6.4 fps against 20.4 with copies
+   (2026-11-30, `docs/findings.md`).
+2. **Title memory in VRAM through the BAR.** The CPU writes it well, but reads it one bus round trip at a time.
+   The title's CPU reads most of its memory (everything but the write-combined class), so this is far slower
+   than the copies. And D3D12 cannot place a heap at an address of the title's choosing: title memory is built
+   from reserved placeholders and shared sections at constrained addresses (32-bit for some heaps, several views
+   of one page), see `vexport-hle` `xmem.rs`.
+3. **Fault-driven page migration (CUDA-style unified memory).** NVIDIA's own unified memory moves pages between
+   the two memories on a fault. It is a compute feature, not reachable from D3D12, and its cost per far fault is a
+   page-table walk plus a PCIe transfer; under pressure it thrashes.
+
+So every PC runtime for a unified-memory console keeps copies and syncs them. The differences between them are
+how little they copy and how cheaply they notice what changed.
+
+## How others do it
+
+- **shadPS4 (PS4).** A GPU-side mirror of the guest address space; CPU writes found by write protection with a
+  4 KiB bit tracker, re-synced on demand when a buffer is bound; each page owned by one buffer at a time (no
+  overlaps). A later direction maps GPU memory at the guest's own address with `VK_EXT_map_memory_placed`, which
+  avoids most dirty tracking. That extension is Vulkan only (D3D12 has no equivalent), and its support on
+  NVIDIA's Windows driver is not confirmed.
+- **Xenia (Xbox 360).** Host page protection where possible, manual checks elsewhere; notes that changing
+  protection is expensive (system calls, TLB flushes).
+- **Linux kernel discussion of coherent CPU/GPU emulation.** Two ways to find what the CPU dirtied before the GPU
+  reads: write-protect and take a fault per dirty page, or scan hardware dirty bits over the whole buffer. Which
+  is cheaper depends on buffer size and access pattern, so the best results interleave both.
+
+Vexport already does what these do, and more: guards (write protection, `crate::watch`) for view memory, the
+kernel write watch for the rest, a journal of what changed with a 2 MiB region summary, compares on the card for
+what shaders wrote, and per-class rules.
+
+## How Vexport bridges the two memories
+
+For each piece of title memory the GPU reads, a host copy (`crate::shadow`) lives on the card or in system RAM
+the card reads. Each frame:
+
+1. **Track**: find what the title's CPU wrote (guards: protect, fault, reopen; or the kernel write watch).
+2. **Up**: copy those bytes into the host copy (refreshes) before a list that reads them runs.
+3. **Back**: compare what shaders wrote on the card, fetch what changed and land it in title memory, in case the
+   CPU reads it.
+
+The console's classes say which of these each block needs:
+
+| Class | Console | Track | Up | Back |
+|---|---|---|---|---|
+| CPU only | the GPU does not map it | no (no shader reads it) | no | no |
+| GPU read-only | GPU reads, CPU reads and writes | yes | yes | no (a GPU write would fault) |
+| Write-combined | CPU writes uncached, GPU reads and writes | yes | yes | mostly no (the CPU does not read it back; small results like exposure are the exception) |
+| Shared | both read and write, cached | yes | yes | yes |
+
+Measured cost per frame by class (session play-1201-014339 and after, the `memclass` cost line):
+
+| Class | Copies alive | Up | Track | Back |
+|---|---|---|---|---|
+| GPU read-only | ~2,500, 3.1 GB | 38-44 MB, 5.2-5.8 ms | ~122 faults 1.7 ms, 10 MB made read-only 0.7 ms | 5.9 MB fetched |
+| Write-combined | ~3,500, 946 MB | 10 MB, 1.9 ms | 1.6 GB asked of the write watch | 6.7 MB fetched |
+| Shared | 92, 35 MB | 0.4 MB, 0.2 ms | ~75 faults 0.5 ms | 0.2 MB |
+| CPU only | none | none | ~60 faults 0.7 ms, 4-5 MB made read-only 0.8 ms | none |
+
+The class that needs both ways (shared) is the smallest. The cost is in keeping the one-way classes up to date.
+
+## The strategies, in one table
+
+Every rule that treats a class differently is a *strategy* in `crate::policy` (one row each: switch, class,
+which of track/up/back/placement it changes, default, and what measured it). The runtime prints the table once
+at start (`memory strategies:` in the log). See `policy.rs` for how to add one.
+
+Ideas not built yet, from the measurements and the sources above:
+
+- Compare what shaders wrote at 4 KiB instead of 64 KiB on the card: would cut write-combined fetches from 6.7 to
+  ~2.7 MB a frame and GPU read-only from 5.9 to ~3.4 MB (counted by the cost line). Built since, off by default and
+  not measured yet: `VEXPORT_CARD_COMPARE_4K` (policy.rs `CardCompare4K`). The compare (`CARD_COMPARE` compiled with
+  `SHIFT` 12) hashes and flags 4 KiB pages of title memory, and a copy keeps a second set of hashes, one per page.
+  The grain changes only when no compare is in the air, and a copy whose hashes are of the other grain is hashed
+  whole first, so a switch by turns (`VEXPORT_AB`) leaves no changed page unflagged. The fetch check
+  (`VEXPORT_FETCH_CHECK`) fetches and hashes whole pages then, not whole 64 KiB pieces. The cost line's last part
+  says what it saved: pages compared and MB not fetched by class. The first runs with it on hung the card about
+  7 s into the world (DEVICE_HUNG). The compare itself is cheap at that grain (2.3 GB hashed in 2.9 ms and compared
+  in 16.5 ms on an RTX 5070 Ti, `card_compare_at_game_scale` in indirect.rs); what was wrong was the landing with
+  the fetch check: touching pages joined into one run were merged from the first page's place, so other bytes went
+  into title memory. Runs are now cut at the grain before they are placed (host/torn.rs `Check::new`); the
+  strategy stays off until a run with the fix.
+- Write-combined copies as a PC game's dynamic upload buffers: one card side in card memory the CPU maps
+  (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR), which the refresh writes straight, instead of a copy on the card of
+  what changed before each submission. Built since, off by default and not measured yet: `VEXPORT_WC_IN_BAR`
+  (policy.rs `WriteCombinedInBar`). What it does and what it keeps:
+  - A title buffer copy wholly in write-combined memory that gets a card side (the same room, budget line and
+    `VEXPORT_CARD_BUFFERS_MB` as any other: it takes the place of a side in the card's own memory, of the same size)
+    gets it in such memory when the card has it (`GPUUploadHeapSupported`) apart from the PC's memory (not an
+    integrated GPU). `VEXPORT_WC_IN_BAR_MB` caps their bytes (unset: no cap of their own); past it, or where such
+    memory cannot be made, the copy has a side in the card's own memory, as before.
+  - The CPU's side stays, in the PC's memory: it is what every take (the changed dwords), merge, landing and check
+    reads. The mapping is only ever written (uncached: a read is a bus round trip each few bytes). So the PC's memory
+    and the card's hold what they held before; what goes is the copy on the card in `card_before` and its list of
+    ranges.
+  - A refresh takes title memory into the CPU's side as before and writes the same runs straight into the mapping
+    (shadow.rs `card_took_runs`), with a store fence after them. They are still noted (`Card::dirty`): `card_before`
+    hashes those pieces again on the card (no copy), so the compare after the next submission flags only what its
+    shaders wrote, and the landing leaves them out as it leaves out bytes not sent yet (`Card::skip`).
+  - Written straight is only what the title's CPU wrote, which submissions in the air do not read (as with the
+    windows in such memory, `VEXPORT_WINDOWS_BAR_MB`). What lands or merges, what is sent again, and title memory our
+    own steps wrote while a submission was prepared (the title's buffer copies done on the CPU, copies at their place,
+    copies of memory to memory) go up on the card in the order of the queue, as before: such a step stands for the
+    title's GPU, and written straight a submission still in the air would read it early. The 64 KiB pages such a
+    step wrote go that way for as long as the copy lives (`ours_wrote`).
+  - Decided when a copy is made: a copy keeps its kind for life, so switching the strategy by turns (`VEXPORT_AB`)
+    changes only the copies made after the switch.
+  - The cost line says, appended: copies in such memory and their MB, MB a frame written straight and in how many
+    runs, ranges a frame not sent on the card, and MB a frame sent on the card all the same (our steps' pages).
+  - Expected: the ~10 MB a frame of write-combined sends (about 3,500 copies' changes, thousands of ranges) no longer
+    recorded and copied on the card before each submission; the CPU writes them over the bus instead (~10 MB a frame
+    at several GB/s, write-combined), beside writing the CPU's side as before. Shaders read such a side from the
+    card's memory, as before. Checked on the card (RTX 5070 Ti, `host/wc_bar_tests.rs`): pieces the CPU wrote
+    straight and hashed again are not flagged, a shader's write is, and its bytes land.
+- For GPU read-only blocks the title rewrites every frame: compare at refresh instead of fault and reprotect. Built
+  since, off by default and not measured yet: `VEXPORT_GPU_READ_ONLY_UPLOAD_ONCE` (policy.rs `GpuReadOnlyUploadOnce`,
+  `watch/keep.rs`). A block wholly in GPU read-only memory that faults again within
+  `VEXPORT_GPU_READ_ONLY_UPLOAD_ONCE_QUIET` frames (4) of its last opening, and that a host copy took as lately (so
+  not a texture's alone, which has no compare), is kept open: no protection, no more faults on the title's threads.
+  It is told written at every asking, as a resting block always was, and a refresh compares it with the copy's CPU
+  side and puts in and sends up only the dwords that changed (`shadow.rs` `take_kept`), with a card side or without.
+  Once no compare has found a change for those frames, or the strategy is switched off (`VEXPORT_AB`), the next
+  asking guards it again; other views of its page are told written while it is open, as with a resting block. The
+  cost line says, appended, with or without the switch: GPU read-only faults by frames since the block's last
+  opening (within a frame, within the quiet frames, later, first: hot against streaming), blocks left open at
+  askings (resting, kept), MB taken again of blocks some copy took earlier in the frame; and with it, blocks kept,
+  re-protections and faults avoided (estimated), and the compares' MB, time and what they sent. A compare of a block
+  is 1.3 to 3.2 us in a synthetic run against 0.6 to 1.0 us for the whole copy it replaces (`compare_of_a_block_costs`
+  in shadow.rs), but ~16 us in gameplay (the send-changed run), so it pays where a kept block is asked about at a
+  few askings a frame.
+- Sends to copies in the card's memory in a dispatch a copy instead of a copy command a run. Built, off by default
+  and not measured yet in a game run: `VEXPORT_SEND_GATHER` (policy.rs `SendGather`, host/send.rs `GATHER`). With
+  `VEXPORT_SEND_OWN` a run up to 256 bytes already goes as pairs of one dispatch a copy; every longer run was a
+  `CopyBufferRegion` of its own, recorded on the submitting thread before each submission and run one after the
+  other by the card. With the switch the runs of whole words go in one dispatch a copy, a group a 4 KiB piece, out of
+  the same memory (the same bytes, so the hashes after the send are the same); runs not of whole words stay copies.
+  Synthetic, on an RTX 5070 Ti (host/send/tests.rs `send_gather_benchmark`, release, 128 copies): 2,048 runs of
+  4 KiB recorded in 0.015 ms against 0.45 and run by the card in 0.01 ms against 0.27; 3,072 runs of 260 B to 16 KiB
+  in 0.025 ms against 0.72, on the card 0.05 against 0.79; two runs of 192 KiB a copy the same either way. The
+  submitting thread's time for these copies is now split on the line of our passes over copies in the card's memory
+  (diagnostics builds): settling for the compare's results, declaring, the locks, taking what changed, taking the
+  bytes, recording the sends and the hash passes, waiting for the bytes, closing and sending, the compare; and the
+  copy commands, barriers and dispatches recorded.
+- The copy-back's hold on the submitting thread. The thread that lands flights (the relay) never takes the
+  submission lock, but every wait for landings was made under it, also by threads that are not the submitting one
+  (`settle_now`: a title thread blocked on a fence without an event, a queue at a memory value, a draw without
+  descriptor slots, a bake's uploads). While such a thread waited for everything in the air to land, the submitting
+  thread stood at the lock. Built, off by default and not measured yet: `VEXPORT_SETTLE_UNLOCKED` (policy.rs
+  `SettleUnlocked`, `host/waits.rs`). Such a wait (fence or memory value) takes the lock only to note how far the
+  line of flights goes (what was sent before it, and a submission being prepared), and waits without the lock until
+  that has landed, read-backs and the title's fences included: what it may read is there as before; flights sent
+  meanwhile may have landed too, as the console's card runs later work while a CPU thread waits. Diagnostics builds
+  append to existing lines who held the lock when the submitting thread waited for it (the preparing line), what
+  each wait for landings waited for: the relay landing or fetching against the card, flights in the air, landings
+  to its end (the settles' line), and the relay's landing by part, so that its "copying back" adds up (the relay's
+  line). The ignored benchmark `settle_unlocked_benchmark` is a model of the lock only (no card): with a landing of
+  2 ms and a fence wait every 4 ms, 2,000 submissions took 1.0 s on against 1.8 s off, 0.1 ms against 0.7 s of it
+  at the lock.
+- One owner per page (as shadPS4): overlapping copies of the same bytes (windows inside windows) are copied once
+  each today (`VEXPORT_WINDOW_SHARE` handles those that begin together).
+- A PC game's budget for the PC's memory in new-area bursts. Built since, off by default and not measured yet:
+  `VEXPORT_PC_BUDGET` (policy.rs `PcBudget`, `residency/budget.rs`). Driving into a new area (session
+  play-1130-232126) committed memory grew 3.5 GB in ~20 s: host copies of new title memory (mostly windows, ~1.1 GB),
+  the shared-buffer blocks of their CPU sides (~0.5 GB), staging of textures (~0.4 GB) and the title's own
+  streaming. What a list or descriptor slot holds cannot go, and idle windows and staging wait 2-5 s at a burst's free
+  memory (`host::ram_idle_for`). With the switch, while `residency::pressured` says the PC is short: windows and
+  staging that nothing holds go after 1 s idle (still 4 frames, and through the bury lag); new staging memory for
+  textures fetched ahead is capped at `VEXPORT_PC_BUDGET_STAGING_MB_S` a second (64), pieces of blocks already made
+  still taken (deferred textures are asked for again, as with `allow_staging_growth`). Host copies and their shared
+  buffers are not capped: each is data a list reads. The residency line says, appended, with or without the switch:
+  MB a second by kind since the last line (grew, the most in one second, let go and shrank with the PC short and
+  not), and what the budget let go sooner and refused.
+- Textures the title fills, in view memory behind the guard, are hashed whole when the guard saw no write to them:
+  at every refresh in their first 64 frames (`HOT_FRAMES`), at their turn every eighth frame, and at every refresh
+  for a while after a hash found a change the guard did not see (texture.rs `Staging::refresh_timed`). That hashing
+  is most of the textures' time on the helper threads (gameplay, 2026-12-01: 43.7 MB hashed a frame for 1.7 MB
+  changed, 5.4-8.7 ms of the threads' time). Two strategies, off by default and not measured in a run yet, cut it;
+  the copies line splits the hashes by why, with or without them:
+  - `VEXPORT_TEXTURE_BLIND_ONCE` (policy.rs `TextureBlindOnceAFrame`): such a look at most once a frame. A texture
+    is refreshed at each submission that samples it, and again after each step that writes title memory; the
+    second look of a frame with no write seen since the first finds the same bytes, unless they were written a way
+    the guard does not see. Writes the guard sees, textures ever caught changing unseen and exact refreshes are
+    hashed as before.
+  - `VEXPORT_TEXTURE_QUIET_RESTART` (policy.rs `TextureQuietRestart`): a staging buffer let go idle and made again
+    for a texture whose last one was checked past its hot frames and never caught changing unseen starts past them,
+    as if it had never been let go (`QUIET` in texture.rs). Its first refresh still reads, hashes and detiles it.
+- Asking the kernel's write watch is 3.6-3.8 ms a frame of the submitting thread in gameplay (~270-330 kernel
+  askings over 1.0-1.9 GB, most of it write-combined memory; fitted at ~1.9 us an asking, ~0.94 us a MB asked and
+  ~0.24 us a 4 KiB page found written). Of it ~0.7 ms is finding what to ask (the spans of the copies a submission's
+  lists refresh, `host.rs`) and the rest the submission's one asking (`watch.rs` `ask_once`); the frame line of title
+  memory now says, appended, where that goes: ending the last one, finding the runs (and what of it is diagnostics
+  only), waiting for other askers, the kernel (its askings, MB and pages), reading and noting the answers. The kernel
+  cannot be split over threads (it makes the askings one at a time; with pages to reset, several threads took twice as
+  long as one), nor asked earlier for less (`VEXPORT_ASK_EARLY`: the cost is the bytes asked, which each submission
+  still asks). Built since, off by default and not measured in a run yet: `VEXPORT_ASK_BESIDE` (policy.rs
+  `AskBeside`, `watch/beside.rs`). The submitting thread holds every range it will ask about and hands the kernel
+  askings to a thread of its own in pieces in address order, each noted and let go as it is answered; its refreshes,
+  handed to the threads in address order, wait only for their own piece, so they copy while the rest is asked about.
+  What ends the standing asking, or adds to it, waits for all of it. In a synthetic submission (release, 5 refreshing
+  threads, ~190 MB asked) it took 14-18% less where its refreshes copied ~2.4 MB, and the same where they copied
+  little: it pays as much as the refreshes copy, up to the asking's time.
+- Re-guard a flush's view memory by runs of blocks, not refresh by refresh. Built since, off by default and not
+  measured in the game yet: `VEXPORT_REGUARD_RUNS` (policy.rs `ReguardRuns`, `host/reguard.rs`).
+  - What it is for: in gameplay (2026-12-01) the helper threads spent 22-37 ms a frame in the ~1,150 refreshes that
+    copy (~57 MB), 20-30 us each, against ~0.45 us for a 2 KiB copy in write-watched memory. In view memory each such
+    refresh asks the guards for itself: a hold of its range, the guards' look (and a `VirtualQuery` where its first
+    block was written), a change of protection per run of its written blocks and per other view of their pages, a
+    note in the journal and the bits published. Up to seven threads change protections at once, and each change
+    takes the address space's lock and makes every core the process runs on forget the pages.
+  - Where the time goes, in every diagnostics build whether the strategy is on or not: the preparing line's flushes
+    handed to the helper threads end with "of the helpers' refreshes that copy": their own askings, of the askings
+    to the guards `VirtualProtect` (ms, calls, blocks), the waits for the guards' lock and for claims (renderer port
+    #6), for holding the ranges, the journal's note and publishing, then the copies themselves (ms, MB), the planning
+    of what to take, and the rest (waiting for a run another thread guards among it); then what the runs did. Counted
+    per thread (`watch.rs` `REFRESH_PARTS`, plain data) and taken per piece (host.rs `FlushClock`).
+  - What it does: on the submitting thread, before the helpers are woken, the flush's refreshes of copies the guards
+    watched when last asked, whose ranges are known view memory and not known by their bits, are sorted by their
+    64 KiB blocks and joined into runs: touching blocks, and blocks with only quiet ones between them (known view
+    memory, known by their bits: the guards' look passes over them), cut at 4 MiB. A run only one refresh wants is
+    left to it. On the helpers, the first refresh of a run to come asks about all of it (`watch.rs` `reguard_run`, a
+    refresh's own asking for more bytes): one hold, one look, one change of protection per run of written blocks, one
+    note, one publishing, by one thread; the run's other refreshes wait for it, then find their ranges known by their
+    bits and take what the journal says, with no guard of their own. The plan is a few loads of bits a refresh and a
+    sort (0.04-0.11 ms a frame in the benchmark below).
+  - Why no write is lost (the order of a refresh's own asking, kept): a block is made read-only and clean, and its
+    note numbered, before any refresh of its run reads it (the run's asking is done before `Runs::before` returns).
+    A write of the title's before the change of protection is in the bytes the refresh reads after it; one after it
+    faults, and the fault takes the block's clean state and its bit before the write goes on, so the next asking
+    tells it written under a higher number and the copy takes it again. A write between the run's asking and a
+    refresh's look at the bits is one just after an asking, as before. Where a run cannot make a block clean (a fault
+    holds its claim, it rests, bytes were put in beside its guard) the range is not known by its bits and the
+    refresh asks for itself. Tested on real guarded view memory with a thread writing all over it while the flushes
+    run (`refreshes_by_runs_lose_no_write_of_a_concurrent_writer`, with and without `VEXPORT_PORT_GUARD=1`; it fails
+    when the guards do not protect).
+  - Measured, synthetic only (`a_frame_of_copying_refreshes_by_runs_and_not`, release with diagnostics, 16 logical
+    processors, an otherwise idle PC; 1,150 copying refreshes of ~50 KB in 16 flushes, medians of 11 frames each,
+    `VEXPORT_PORT_GUARD=1`): copies side by side in one view, all written, 49.7 ms off against 4.8 on (the guards'
+    look and changes of protection over a long run of written pages are dear: 1,150 calls 66 ms against 32 calls
+    0.4 ms); a third of 3,450 blocks written at random in one view (the per-refresh cost nearest the game's, ~30 us),
+    8.6 against 4.8 ms, the threads' time in them 37.7 against 19.9 ms, 1,150 calls 15.8 ms against 776 calls 1.2 ms;
+    a view to a block, all written, 3.2 against 2.9 ms (a change cannot span two views: the run's fails and goes
+    block by block). Without the port: 87.6 against 5.8, 9.2 against 5.4, 8.4 against 3.6 ms. Release without
+    diagnostics, the same three: 51.1 against 4.7, 6.2 against 4.2, 3.1 against 2.7 ms (without the port 90.4
+    against 5.3, 7.5 against 4.8, 6.6 against 3.2). In the game the
+    helpers' threads compete with the title's for cores, so a change of protection and its waits cost more than
+    here; which layout the title's copying refreshes have is what the line above says (calls against blocks).
+  - What it may cost: a run's other refreshes wait while one thread guards it (up to 4 MiB of blocks; "the rest" on
+    the line); the plan is on the submitting thread (~7,650 refreshes a frame in gameplay: some 0.2 ms if the
+    benchmark's rate holds); a quiet block the title writes between the plan and the run is guarded again by the run,
+    as any asking of it would. To measure: `VEXPORT_AB=10,VEXPORT_REGUARD_RUNS` and the `A/B phase` lines, with the
+    preparing line's "of the helpers' refreshes that copy" for each phase.
+
+## The audit of 2026-12-01 (issue #1 of this repository)
+
+An outside read-only audit of the unified-memory and Resizable BAR code, at commit `98c633f`. What was taken, and
+what was not and why:
+
+Taken:
+
+- **A raw NUL byte in `placement.rs`** (a char literal written with the byte itself, not `'\0'`): replaced by the
+  escape, same meaning; tools now read the file as text.
+- **`scratch_card` and an integrated GPU** (host.rs): the default now asks `placement::separate_card_memory()` before
+  the budget test, so an integrated GPU does not put list scratch in "card memory the CPU maps", which is the PC's
+  memory there anyway.
+- **`VEXPORT_INPLACE=2` with `VEXPORT_LATE_WAIT`**: the two read stale bytes together and nothing connected them;
+  the runtime now warns once at the start when both are set.
+- **The free path tells the in-place registry** (item A5): `watch::title_memory_freed` now lets go of what is read in
+  place over freed memory and forgets the views there, as the remap path did (`inplace::title_memory_freeing`,
+  `views_gone`). Nothing is in place unless `VEXPORT_INPLACE` is on, and then it returns at once.
+- **A budget of 0 (as under Wine) falls back to the adapter's sizes** (item B1): `Host::video_memory` uses the
+  adapter's dedicated and shared memory sizes where the system says a budget of 0, and says so once in the log, so
+  what decides by the budget does not quietly turn off.
+- **Doc findings** (items B5 and C): `README-fxceless.md` no longer says "first stage only" of `VEXPORT_INPLACE`; the
+  README points to the switch table below; `VEXPORT_LATE_WAITS` is described as what it is.
+- **Textures in place, for the subset that can be** (item A3), taken off: `VEXPORT_INPLACE_TEXTURES` (policy.rs
+  `InPlaceTextures`, placement, every class, off, not measured yet), only with `VEXPORT_INPLACE` 1 or 2. When a
+  host copy is made (resource.rs `hosted`, `in_place_copy`), a texture the title fills whose console layout is the
+  host's row-major one is a row-major cross-adapter texture placed in a heap opened on its own title memory
+  (inplace.rs `texture_shape`, `rows_match`, `place_texture`, `texture_for`): no staging buffer, hash, detiling or
+  upload (texture.rs `upload_from`, `staging`, `unchanged`); the title's CPU writes are in the memory the card
+  samples, seen at the next submission, as for buffers in place; a copy into it writes title memory (no zeros
+  first, texture.rs `zeros`; no copy-back, texback.rs). Freeing the memory lets the copy go (inplace.rs
+  `title_memory_freeing`, resource.rs `in_place_let_go`). The subset, and what decides it:
+  - D3D12 allows a texture in such a heap only with the row-major layout, which it allows only for 2D, one level,
+    one layer, no MSAA, no depth, not YUV, cross-adapter (the `D3D12_TEXTURE_LAYOUT` reference); shaders may read
+    one only where `CrossAdapterRowMajorTextureSupported` is true ("FALSE means the device only supports copy
+    operations to and from cross-adapter row-major textures", the `D3D12_FEATURE_DATA_D3D12_OPTIONS` reference).
+  - The console's layout must be the host's: linear (every swizzle mode needs detiling), one plane, not
+    block-compressed, not a depth format, no view in another format over it (`resource::aliased`), on a 64 KiB line
+    (a placed texture's alignment), in private memory committed whole (as for buffers; not view memory), and the
+    same rows. The console rounds a linear row up to 256 bytes (addrlib's `HwlComputeSurfaceInfoLinear`); the
+    device's rounding is not documented and `GetCopyableFootprints` does not give it (it gives a copy's 256):
+    measured once by copying out of placed textures (inplace.rs `row_major_alignment`), the software adapter and
+    the RTX 5070 Ti round to 128 bytes, so only rows whose 128-byte rounding is a multiple of 256 are taken (a row
+    of 33 bytes is turned down, one of 400 taken).
+  - Measured on this PC (2026-12-01): the RTX 5070 Ti says `CrossAdapterRowMajorTextureSupported` false, so on it
+    the subset is empty and every texture keeps the staged path (counted "refused" on the in-place line). On the
+    software adapter, which samples them, seven textures of seven formats sample bit for bit what the staged path
+    samples (Load and bilinear SampleLevel), see the CPU's later writes with no upload, and a copy into one lands in
+    its memory (`inplace/texture_tests.rs`). What is left: the subset is empty on a card like this one (copies out
+    of such a texture are allowed there, but a copy is what the staged path makes already); where a card samples
+    them, a run to say how many of the title's textures are linear single-level 2D in private memory, and whether
+    reading them across the bus pays (it did not for buffers).
+
+Taken, off by default, needs hardware to test:
+
+- **The page pool in place where its section is committed** (item A2): `VEXPORT_INPLACE_PAGE_POOL` (policy.rs
+  `InplacePagePool`, "not measured yet: needs Wine (a committed page pool) to test"). `xmem` makes the pool's
+  sections `SEC_COMMIT` under Wine only and tells the GPU side so (`title_memory_section(.., committed)`); on Windows
+  they are `SEC_RESERVE`, which the host refuses, and nothing changes there with the switch on or off. With
+  `VEXPORT_INPLACE` on and the switch on, title memory that is one run of a view of a committed section
+  (`inplace::pool_run`) is a buffer placed at the view's offset in a heap opened on the whole section, once a section
+  (`inplace::place_in_pool`, `OpenExistingHeapFromFileMapping`: the heap is the section's pages, not the view, so the
+  title can still unmap and remap, and it locks nothing). The identity problem the code named: a view's bytes change
+  when the title maps other pages at its address. The remap, the unmap and the free all reach
+  `inplace::title_memory_freeing` (watch.rs `title_memory_changed_outside`, `title_memory_freed`), which lets go what
+  is in place over the range from the tables (`shadow::in_place_let_go`) right after the runtime maps, before the
+  title's next submission; the next ask places it anew at the pages shown then. A placement that raced a remap (the
+  views looked at, then changed before the copy was in the tables) is counted first and then checked against the
+  views again (`inplace::still_shows`): if they changed it is dropped, and a remap after the check finds it counted
+  and lets it go once the table it goes into is free. What it still assumes, as renderer port 1 does: a list recorded
+  before a remap and submitted after reads the pages it was recorded with. Tested on the software adapter with
+  sections made committed in the tests (`inplace.rs` `warp_a_view_of_a_committed_section_is_placed_through_the_section`,
+  `page_pool_views_are_placed_only_with_the_switch_and_a_committed_section`; `shadow.rs`
+  `warp_a_view_in_place_is_let_go_when_the_title_maps_other_pages_there`); whether Wine's D3D12 opens such a heap at
+  all is what a run there has to say (the `title memory in place` line counts what was placed and dropped).
+- **Cache-coherent UMA** (item A6): `VEXPORT_UMA_COHERENT` (policy.rs `UmaCoherent`, "not measured yet: needs an
+  integrated GPU with cache-coherent UMA to test"; `placement::uma_coherent`). Only on
+  `HostMemory::Integrated { cache_coherent: true }`, never on a card of its own (there the switch is not even read).
+  Taken: the F1 menu's and the stats panel's boxes (`host/menu.rs`, `host/panel.rs`) are copied onto the swap chain's
+  buffer straight from the upload buffer the CPU painted, with no buffer in the card's memory and no copy into it in
+  between; one upload buffer more keeps the one painted over read frames ago. Left, and why: upload and read-back
+  heaps are write-back in the PC's memory there already (checked with `GetCustomHeapProperties` on the software
+  adapter, which is such a GPU: `upload_and_read_back_heaps_are_write_back_on_cache_coherent_uma`), so a custom heap
+  gains nothing; texture staging would need host textures in a heap the CPU maps and `WriteToSubresource`, which
+  writes at once while lists in the air may still sample the texture; capture read-back (diagnostics) is one copy of
+  the swap chain's buffer, which the CPU cannot map.
+
+Not taken, on purpose:
+
+- **Turning the in-place ("zero-copy") paths on** (item A1; the page pool, A2, and textures, A3, are taken
+  above, off). These are the unified-memory way: the card reads the title's memory where it lies, across the
+  bus. Measured here they are slower (6.4 against 20.4 fps with renderer ports 1 and 5, 2026-11-30); the direction
+  of this work is the opposite (each kind of memory a home on the PC side, `policy.rs`). The in-place code stays,
+  off by default.
+- **The BAR aperture size** (item B2): in D3D12 `GPUUploadHeapSupported` is only true when the whole of the card's
+  memory is visible to the CPU (the GPU upload heaps spec), so a D3D12 path that checks it cannot meet a 256 MiB
+  window. The Vulkan runtime's heap-size check stays the reference for the Vulkan side.
+- **Porting `VICTORY_WC_BAR`** (item B4): the BAR copies of write-combined buffers were built here instead and
+  measured (`VEXPORT_WC_IN_BAR`: almost nothing goes through them, off).
+
+Switches the audit found documented only in code comments:
+
+| Switch | What it does | Default |
+|---|---|---|
+| `VEXPORT_INPLACE` | the card reads title memory in place: 1 private committed windows, 2 also title buffers (but not big card-memory ones) | 0, off |
+| `VEXPORT_INPLACE_MB` | the most title memory in place at once | 4096 |
+| `VEXPORT_INPLACE_TEXTURES` | with `VEXPORT_INPLACE`, linear single-level 2D textures in place (a strategy row: policy.rs `InPlaceTextures`) | off |
+| `VEXPORT_INPLACE_PAGE_POOL` | with `VEXPORT_INPLACE`, view memory of a committed page pool section (Wine) in place (policy.rs `InplacePagePool`) | off |
+| `VEXPORT_UMA_COHERENT` | on an integrated GPU with cache-coherent UMA, the F1 menu and stats panel skip their staging copy (policy.rs `UmaCoherent`) | off |
+| `VEXPORT_INPLACE_PROBE` | test the host's support for placed memory at the start | off |
+| `VEXPORT_LATE_WAIT` | lists wait for what they read as late as possible (0, 1, 2); not with `VEXPORT_INPLACE=2` | see host.rs `late_stage` |
+| `VEXPORT_LATE_WAITS` | not `VEXPORT_LATE_WAIT`: with `=1`, the title's frame waits sleep to the next timer tick, as before a change of 17 ms a frame (`frame.rs`) | off |
+| `VEXPORT_SCRATCH_CARD` | list scratch in card memory the CPU maps (1 on, 0 off; unset: with a separate card and a budget of 9 GiB or more) | auto |
+| `VEXPORT_WINDOWS_BAR_MB` | the most title memory windows in card memory the CPU maps | 0; the launcher gives 3072 on PCs under 48 GB |
+| `VEXPORT_WINDOWS_BAR_LINE` | how full the card may be (percent of its budget) before windows stop going into BAR memory while the PC is short | 86 |
+| `VEXPORT_SEND_BAR` | sends to copies on the card through BAR memory | off (measured a loss) |
+
+## Sources
+
+- [Xbox Series X specs (GameSpot)](https://www.gamespot.com/articles/xbox-series-x-official-specs-target-performance-an/1100-6474792/)
+- [The Xbox Series X Review (AnandTech)](https://www.anandtech.com/show/16217/the-xbox-series-x-review-ushering-in-next-gen/2)
+- [D3D12 GPU Upload Heaps spec (Microsoft DirectX-Specs)](https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html)
+- [Effective use of D3D12_HEAP_TYPE_GPU_UPLOAD (GPUOpen)](https://gpuopen.com/learn/using-d3d12-heap-type-gpu-upload/)
+- [GPU memory pools in D3D12 (MJP)](https://therealmjp.github.io/posts/gpu-memory-pool)
+- [Optimizing DX12 resource uploads with CPU-visible VRAM (NVIDIA)](https://developer.nvidia.com/blog/optimizing-dx12-resource-uploads-to-the-gpu-using-cpu-visible-vram)
+- [shadPS4: guest buffer manager](https://shadps4.net/index.php/category/developing)
+- [VK_EXT_map_memory_placed (Khronos)](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_map_memory_placed.html)
+- [Xenia memory architecture (third-party docs)](https://www.mintlify.com/emoose/xenia/architecture/memory)
+- [Coherent CPU/GPU memory emulation, Linux kernel list](https://lists.openwall.net/linux-kernel/2019/03/20/701)
+- [Improving GPU memory oversubscription performance (NVIDIA)](https://developer.nvidia.com/blog/improving-gpu-memory-oversubscription-performance/)

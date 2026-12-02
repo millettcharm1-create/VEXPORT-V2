@@ -629,6 +629,30 @@ impl Notes {
 /// Pieces whose differing bytes title memory held already ([`piece_at`]), since the start.
 pub(crate) static SAME: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// What the last [`piece`] on this thread looked at: its 4 KiB pages,
+    /// those in which a byte differs from the reference (the CPU's side), and
+    /// 1 if title memory held the differing bytes already. Plain data (no
+    /// destructor, `AGENTS.md`: runtime traps).
+    static LOOKED: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// [`LOOKED`], for `crate::memclass`'s why of what is fetched (by the class
+/// of the copy the caller merged into).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn looked() -> [u32; 3] {
+    LOOKED.try_with(std::cell::Cell::get).unwrap_or_default()
+}
+
+/// Sets [`LOOKED`] (with diagnostics; nothing without).
+#[inline]
+fn looked_at(pages: usize, differing: usize, same: bool) {
+    #[cfg(feature = "diagnostics")]
+    let _ = LOOKED.try_with(|l| l.set([pages as u32, differing as u32, u32::from(same)]));
+    let _ = (pages, differing, same);
+}
+
 /// Lands one piece: `parts` (offsets from and to) of the bytes at `now`,
 /// which the card wrote, go into title memory from `title` on and into
 /// `held` ([`crate::safecopy::merge`] says how, and what `take` is). The
@@ -665,6 +689,7 @@ unsafe fn piece_at(
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
     let Some(end) = parts.last().map(|p| p.1) else {
+        looked_at(0, 0, false);
         return 0;
     };
     // From here until the piece is put the runtime changes no mapping: our
@@ -689,7 +714,12 @@ unsafe fn piece_at(
             }
         });
         let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+            let mut looked = 0;
+            for_pages(title, parts, |_, _| {
+                count(stat::PAGES, 1);
+                looked += 1;
+            });
+            looked_at(looked, 0, false);
             return 0;
         };
         // What differs from the reference but is in title memory already: a copy at its place in a list that
@@ -709,14 +739,17 @@ unsafe fn piece_at(
                 }
             });
             if same {
+                let mut looked = 0;
                 for_pages(title, parts, |from, n| {
                     count(stat::PAGES, 1);
+                    looked += 1;
                     if differing[(title + from) / PAGE - base] {
                         // SAFETY: the caller's: both are ours for the part's bytes, and nothing else writes `held`.
                         unsafe { std::ptr::copy_nonoverlapping(now.add(from), held.add(from), n) };
                     }
                 });
                 SAME.fetch_add(1, Ordering::Relaxed);
+                looked_at(looked, differing.iter().filter(|&&d| d).count(), true);
                 return 0;
             }
         }
@@ -797,6 +830,9 @@ unsafe fn piece_at(
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    // (Through a view of ours every page was merged: those with a new byte.)
+    let differ = if beside.is_some() { new_pages as usize } else { differing.iter().filter(|&&d| d).count() };
+    looked_at(pages as usize, differ, false);
     dwords * 4
 }
 
