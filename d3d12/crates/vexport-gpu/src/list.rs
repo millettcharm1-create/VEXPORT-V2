@@ -151,6 +151,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
+    list.count_call();
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -285,6 +286,19 @@ pub(crate) static CLOSED_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std
 #[cfg(windows)]
 fn fresh_closed() -> Option<crate::host::HostList> {
     use std::sync::atomic::Ordering::Relaxed;
+    // (`VEXPORT_SHARED_ALLOCATORS`) The idle lists are closed already, and hold no allocator; a new one gives its
+    // allocator back once closed: it never ran, and the title's reset opens it on one.
+    if crate::host::shared_allocators() {
+        if let Some(list) = take_idle() {
+            CLOSED_TAKEN[0].fetch_add(1, Relaxed);
+            return Some(list);
+        }
+        let fresh = crate::host::host()?.new_list().ok()?;
+        fresh.close();
+        fresh.release_allocator();
+        CLOSED_TAKEN[1].fetch_add(1, Relaxed);
+        return Some(fresh);
+    }
     if closed_ahead()
         && let Some(Closed(list)) = IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).pop()
     {
@@ -318,18 +332,24 @@ fn pools() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
-    let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
-        if let Some(Idle(_, bytes, _)) = &taken {
-            idle.1 -= bytes;
+    match take_idle() {
+        // (`VEXPORT_SHARED_ALLOCATORS`) An idle list waits closed without an allocator: the reset opens it on one.
+        Some(list) if crate::host::shared_allocators() => {
+            list.reset();
+            Some(list)
         }
-        taken
-    };
-    match idle {
-        Some(Idle(list, _, _)) => Some(list),
+        Some(list) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
+}
+
+/// The idle list put by last ([`IDLE`]), if any.
+#[cfg(windows)]
+fn take_idle() -> Option<crate::host::HostList> {
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Idle(list, bytes, _) = idle.0.pop()?;
+    idle.1 -= bytes;
+    Some(list)
 }
 
 /// `VEXPORT_HOST_LIST_CAP_N`: the most host lists alive before [`recycle`] lets go of the ones that have run
@@ -409,6 +429,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         drop(_uploads);
         // (`VEXPORT_HOST_LIST_CAP`) Past the cap a list that has run is let go here, as one the full pool turns
         // away is, with its allocator.
+        // (`VEXPORT_SHARED_ALLOCATORS`) Its submission has run (the fence passed): its allocator is reset and goes
+        // back to the pool, and the list waits idle, closed, without one, or goes (past the cap, or no room). One
+        // that did not run goes as before, with its allocator.
+        if crate::host::shared_allocators() {
+            if ran.contains(&i) {
+                host.reset_idle();
+                if over_cap() {
+                    CAP_LET_GO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    keep_idle(host);
+                }
+            }
+            continue;
+        }
         if ran.contains(&i) && over_cap() {
             CAP_LET_GO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
@@ -426,30 +460,36 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            let now = crate::host::now_ms();
-            idle.0.push(Idle(host, bytes, now));
-            idle.1 += bytes;
-            // (`VEXPORT_ALLOCATOR_TRIM=1`) Lists the frames did not need for
-            // that long are let go, with their allocators: the pool is last
-            // in, first out, so its oldest are the surplus of a spike, and
-            // nothing resets them again. Their submissions have run, as
-            // every idle list's (one the full pool turns away goes the same
-            // way).
-            if let Some(secs) = crate::host::allocator_trim() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                crate::host::ALLOCATOR_TRIMS[2].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                // Released outside the lock.
-                drop(idle);
-                drop(gone);
-            }
-        }
+        keep_idle(host);
     }
     trim_to_cap();
+}
+
+/// A list reset after its run waits in [`IDLE`] while there is room.
+#[cfg(windows)]
+fn keep_idle(host: crate::host::HostList) {
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        let now = crate::host::now_ms();
+        idle.0.push(Idle(host, bytes, now));
+        idle.1 += bytes;
+        // (`VEXPORT_ALLOCATOR_TRIM=1`) Lists the frames did not need for
+        // that long are let go, with their allocators: the pool is last
+        // in, first out, so its oldest are the surplus of a spike, and
+        // nothing resets them again. Their submissions have run, as
+        // every idle list's (one the full pool turns away goes the same
+        // way).
+        if let Some(secs) = crate::host::allocator_trim() {
+            let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+            let gone: Vec<Idle> = idle.0.drain(..n).collect();
+            idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+            crate::host::ALLOCATOR_TRIMS[2].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            // Released outside the lock.
+            drop(idle);
+            drop(gone);
+        }
+    }
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
