@@ -170,6 +170,39 @@ pub fn trace_big_allocations() -> bool {
     bigalloc::threshold_from(value.as_deref()).is_some_and(bigalloc::install)
 }
 
+/// How soon the process allocator (mimalloc, the `mimalloc` feature) gives freed memory back to the PC,
+/// `VEXPORT_ALLOC_PURGE_MS=<n>`: freed pages are decommitted `n` ms after their last use, arenas included (their
+/// own delay is mimalloc's times 10 by default: 10 s). Unset: mimalloc's defaults. Call it first thing in `main`.
+///
+/// Why: the memory map's owners line (session play-1202-215947) named mimalloc's arena allocations
+/// (`prim/windows/prim.c`) as three of the nine private allocations of 1024 MB, 2.1 GB committed, made on the
+/// DirectStorage threads, whose requests take buffers of the source's and the destination's size each
+/// (`dstorage.rs` read_source, the inflate buffer, `into_destination`). While the title streams without pause, a
+/// freed buffer stays committed for its 10 s and the next is cut from fresh pages. Not measured yet: a short delay
+/// costs a decommit and a page fault per page when a freed range is used again. Returns the delay set.
+pub fn tune_allocator() -> Option<i32> {
+    let ms: i32 = std::env::var("VEXPORT_ALLOC_PURGE_MS").ok()?.trim().parse().ok()?;
+    #[cfg(feature = "mimalloc")]
+    {
+        unsafe extern "C" {
+            fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+        }
+        // mimalloc v3's `mi_option_t` (include/mimalloc.h): purge_delay and arena_purge_mult.
+        const PURGE_DELAY: std::ffi::c_int = 15;
+        const ARENA_PURGE_MULT: std::ffi::c_int = 24;
+        // SAFETY: mimalloc's documented option setters, with values in their ranges; mimalloc reads options at
+        // each purge, so setting them after its first allocation takes effect from then on.
+        unsafe {
+            mi_option_set(PURGE_DELAY, ms.max(0) as std::ffi::c_long);
+            mi_option_set(ARENA_PURGE_MULT, 1);
+        }
+        tracing::info!(purge_ms = ms, "allocator: freed memory given back after this delay, arenas too (VEXPORT_ALLOC_PURGE_MS)");
+    }
+    #[cfg(not(feature = "mimalloc"))]
+    tracing::info!("allocator: VEXPORT_ALLOC_PURGE_MS has no effect without the mimalloc feature (the system heap)");
+    Some(ms)
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
