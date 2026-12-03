@@ -1604,8 +1604,16 @@ const BATCHES: u32 = 8;
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     /// With when it was made ([`now_ms`]): [`allocator_trim`] takes an old
-    /// one anew at the list's reset.
-    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+    /// one anew at the list's reset. `None` with [`allocators::shared`]: the
+    /// list then holds `shared` instead.
+    allocator: Mutex<Option<(ID3D12CommandAllocator, u64)>>,
+    /// With [`allocators::shared`]: the allocator the list records into, held
+    /// from its opening until its submission has run; `None` while it waits
+    /// idle ([`HostList::reset_idle`]).
+    shared: Mutex<Option<allocators::Pooled>>,
+    /// The title's calls recorded since the last reset ([`HostList::count_call`]):
+    /// what [`allocators`] takes for an allocator's size.
+    calls: std::sync::atomic::AtomicU64,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -5676,6 +5684,9 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+// Command allocators shared by host lists (`crate::policy::Strategy::SharedAllocators`).
+pub(crate) mod allocators;
+pub(crate) use allocators::shared as shared_allocators;
 pub(crate) mod awake;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod buffers_made;
@@ -6131,15 +6142,20 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            // (`VEXPORT_SHARED_ALLOCATORS`) Opened on an allocator of the pool's, held until its run.
+            let (own, shared) = if allocators::shared() {
+                (None, Some(allocators::take(&self.device)?))
+            } else {
+                (Some(self.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT)?), None)
+            };
+            let allocator = own.as_ref().or(shared.as_ref().map(|p| &p.allocator)).expect("one or the other");
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
+                allocator,
                 None,
             )?;
+            let made = now_ms();
             let prelude = PreludeSlot(Mutex::new(if lazy_prelude() {
                 None
             } else {
@@ -6169,7 +6185,9 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator: Mutex::new((allocator, now_ms())),
+                allocator: Mutex::new(own.map(|own| (own, made))),
+                shared: Mutex::new(shared),
+                calls: std::sync::atomic::AtomicU64::new(0),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -9027,11 +9045,93 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
-        self.changed_something();
-        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self.clear_recording();
+        let reset = if let Some((allocator, made)) = &mut *self.allocator.lock().unwrap_or_else(|e| e.into_inner()) {
+            // (`VEXPORT_ALLOCATOR_TRIM=1`: an old allocator is taken anew
+            // here, where it holds nothing that runs.)
+            let fresh = allocator_refresh(allocator, made, 0);
+            // SAFETY: the list is not executing; a fresh allocator is new
+            // and empty.
+            unsafe { (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None)) }
+        } else {
+            self.reset_shared()
+        };
+        if let Err(e) = reset {
+            fail(format_args!("a host command list did not reset ({e})"));
+        }
+        self.prelude_back();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// (`VEXPORT_SHARED_ALLOCATORS`) [`HostList::reset`]'s allocator and list: the one the list holds is reset in
+    /// place (as an own one is), or, held by none since [`HostList::reset_idle`], one is taken from the pool, reset
+    /// already.
+    fn reset_shared(&self) -> windows::core::Result<()> {
+        let calls = self.calls.swap(0, Ordering::Relaxed);
+        let mut slot = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_mut() {
+            Some(pooled) => {
+                pooled.note(calls);
+                // SAFETY: as for an own allocator: the list's last submission has run.
+                unsafe { pooled.allocator.Reset()? }
+            }
+            None => *slot = Some(allocators::take(&host().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?.device)?),
+        }
+        let pooled = slot.as_ref().expect("taken");
+        // SAFETY: a closed list of ours; the allocator is reset and no other list records into it.
+        unsafe { self.list.Reset(&pooled.allocator, None) }
+    }
+
+    /// (`VEXPORT_SHARED_ALLOCATORS`) As [`HostList::reset`] for a list that goes to wait idle, closed: what it held
+    /// goes as there, and its allocator is reset and goes back to the pool ([`allocators::give`]); the list is left
+    /// closed and holds none until [`HostList::reset`] opens it on one. Only after the list's last submission has
+    /// run, or if it was never submitted, and while it is closed.
+    pub(crate) fn reset_idle(&self) {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let _resetting = crate::timeline::span("resetting a host list to wait idle");
+        self.clear_recording();
+        self.release_allocator();
+        self.prelude_back();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// (`VEXPORT_SHARED_ALLOCATORS`) The list's shared allocator, if it holds one, is reset and goes back to the
+    /// pool. Only after the list's last submission has run, or if it was never submitted, and while it is closed:
+    /// resetting an allocator whose commands may still run is a removed device.
+    pub(crate) fn release_allocator(&self) {
+        let taken = self.shared.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(pooled) = taken {
+            // SAFETY: as this function's callers promise.
+            unsafe { allocators::give(pooled, self.calls.swap(0, Ordering::Relaxed)) };
+        }
+    }
+
+    /// A title call recorded into the list (`crate::list`): [`allocators`] takes the most of them a recording put
+    /// into an allocator for its size.
+    pub(crate) fn count_call(&self) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Its prelude ran with its last submission, which has run: another list may take it ([`prelude_pool`]).
+    fn prelude_back(&self) {
+        if prelude_pool() {
+            let prelude = self.prelude.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(prelude) = prelude {
+                give_prelude(prelude);
+            }
+        }
+    }
+
+    /// What a reset lets go of, but the allocator and the list themselves.
+    fn clear_recording(&self) {
+        self.changed_something();
+        self.resets.fetch_add(1, Ordering::Relaxed);
         self._alive.used();
         self.hudless.store(0, Ordering::Relaxed);
         *self.gbuffer.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -9064,28 +9164,6 @@ impl HostList {
             };
             give_batches(given);
         }
-        let reset = {
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
-            // (`VEXPORT_ALLOCATOR_TRIM=1`: an old allocator is taken anew
-            // here, where it holds nothing that runs.)
-            let fresh = allocator_refresh(allocator, made, 0);
-            // SAFETY: the list is not executing; a fresh allocator is new
-            // and empty.
-            unsafe { (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None)) }
-        };
-        if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
-        }
-        // Its prelude ran with its last submission, which has run: another list may take it ([`prelude_pool`]).
-        if prelude_pool() {
-            let prelude = self.prelude.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(prelude) = prelude {
-                give_prelude(prelude);
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -10724,7 +10802,7 @@ mod batch_scratch_tests {
             return;
         };
         let list = host.new_list().unwrap();
-        let allocator = |l: &HostList| l.allocator.lock().unwrap().0.as_raw() as usize;
+        let allocator = |l: &HostList| l.allocator.lock().unwrap().as_ref().unwrap().0.as_raw() as usize;
         let first = allocator(&list);
         TEST_ALLOCATOR_TRIM.set(Some(3600));
         list.close();

@@ -162,6 +162,9 @@ pub(crate) enum Strategy {
     /// go oldest first until the shortfall is let go; card sides of windows not used lately go last in line for the
     /// card while it is short.
     DropRebuildable,
+    /// Host lists hold a command allocator only while they record and run; once their submission has run it is
+    /// reset and goes to a small shared pool, and idle lists hold none.
+    SharedAllocators,
 }
 
 /// One row of [`TABLE`].
@@ -180,7 +183,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 42] = [
+pub(crate) static TABLE: [Row; 43] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -559,6 +562,15 @@ pub(crate) static TABLE: [Row; 42] = [
         what: "at each sweep (host.rs sweep, once a second, after the usual letting go), while the PC's free physical memory is under VEXPORT_DROP_REBUILDABLE_FREE_MB (2048): of the windows of title memory outside buffers and the staging buffers of textures that the usual sweep could let go but for their idle time (nothing holds them; unused 0.5 s and 4 frames), those used longest ago go first, whatever the kind, until the shortfall to the line and 512 MB more is let go or VEXPORT_DROP_REBUILDABLE_MB (1024) is; windows shaders were declared to write, with a copy-back pending, in place, placed over another or in card memory the CPU maps stay. The next use makes them again from title memory by the usual paths, counted on the residency line (bytes let go and made again, by kind). While the card's use is 90 % of its budget or more, the card sides of windows not asked for in 2 s get D3D12_RESIDENCY_PRIORITY_MINIMUM, and NORMAL again once asked for; nothing is evicted (residency/drop.rs, shadow/rebuild.rs, texture/rebuild.rs; asked at each sweep, so VEXPORT_AB switches it by turns)",
         measured: "not measured yet",
     },
+    Row {
+        strategy: Strategy::SharedAllocators,
+        switch: "VEXPORT_SHARED_ALLOCATORS",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "command allocators are the recording's, not the host list's (host/allocators.rs): a host list takes one from a shared pool (or a new one) when it is opened for recording and holds it while it records, is closed and is in flight; once its submission has run (list.rs recycle, only for submissions waited for: the fence passed) or if it never ran, the allocator is reset and goes back to the pool, and the list waits idle, closed, holding none (list.rs IDLE; IDLE_CLOSED is not used), to be reset later on any allocator. The pool keeps at most VEXPORT_SHARED_ALLOCATORS_KEEP (256; 8 to 4096) allocators and VEXPORT_SHARED_ALLOCATORS_CALLS (2,000,000) title calls' worth of them (the most calls one recording put into each stands for its size: what the driver holds per call is not measured yet); past either the largest go first, and those not taken for 30 s go; a quarter of both while the PC is short of memory. An allocator goes into the pool only from where the path without the switch resets it already, so nothing taken from it can hold work that runs. Lists of ours that are never let idle (copy lists, bakes) hold the one they took, as they held their own. Preludes keep their own allocators (their pool, VEXPORT_PRELUDE_POOL). Decided once at the start, so VEXPORT_AB does not switch it; the command allocator line (with the memory lines in diagnostics builds) gives allocators alive, pooled, held by lists and made a second",
+        measured: "not measured yet. Before it (session play-1202-175944, RTX 5070 Ti 16 GB, 32 GB RAM): 803 write-combined private allocations of 32 MB (8.4 GB) and 47 of 64 MB (3 GB) that no count of the runtime's explains, going with the host lists alive (~1,750; 5,000-6,600 with VEXPORT_HOST_LIST_CAP, private memory 9 GB higher), each holding an allocator of its own",
+    },
 ];
 
 /// Whether a strategy is on now: its variable once (on unless `0`, or off unless set and not `0`, as its row
@@ -825,6 +837,14 @@ mod tests {
             (row.switch, row.on_by_default, row.class, row.job, row.measured),
             ("VEXPORT_DROP_REBUILDABLE", false, None, super::Job::Placement, "not measured yet")
         );
+    }
+
+    /// Shared command allocators: off until a run shows what they save.
+    #[test]
+    fn the_shared_allocators_row() {
+        let row = &TABLE[Strategy::SharedAllocators as usize];
+        assert_eq!((row.switch, row.on_by_default, row.class, row.job), ("VEXPORT_SHARED_ALLOCATORS", false, None, super::Job::Placement));
+        assert!(row.measured.starts_with("not measured yet"));
     }
 
     /// Unset is the default; `0` is off; anything else is on.

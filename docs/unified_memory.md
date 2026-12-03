@@ -512,7 +512,7 @@ Ideas not built yet, from the measurements and the sources above:
     and what it turned down by why. To measure: private MB and the frame time with and without; how much of the
     GPU read-only class is runs of committed sections is what the line's "not one run" says.
 
-- **The driver's own memory** (all three off; `policy.rs` `HostListCap`, `PipelinesAheadCap`, `PipelinesAheadLetGo`).
+- **The driver's own memory** (all four off; `policy.rs` `HostListCap`, `SharedAllocators`, `PipelinesAheadCap`, `PipelinesAheadLetGo`).
   On the 32 GB test PC (RTX 5070 Ti, 2026-12-01) the process reached 29-30 GB private, and about 10 GB of it no
   memory line explained; free memory fell from 15.7 to 2.4 GB in the run's first minute. Suspected, not measured
   yet: the driver's memory behind ~1,700 host lists (each a command allocator, which never gives back the most it
@@ -527,6 +527,27 @@ Ideas not built yet, from the measurements and the sources above:
     alive, one whose submission has run is let go with its allocator instead of waiting idle (up to 512 idle and
     96 closed before), and the idle ones put by longest ago go first. Title lists and lists in flight keep theirs;
     the cap bounds the spares. Of the ~1,700: some 632 are the title's own lists, made at its start (run 69).
+  - `VEXPORT_SHARED_ALLOCATORS` (`host/allocators.rs`; `list.rs` `recycle`, `fresh_list`, `fresh_closed`; off):
+    the command allocator belongs to the recording, not the host list, as PC titles do it. Measured before it
+    (session play-1202-175944, RTX 5070 Ti 16 GB, 32 GB RAM, private memory ~29 GB): a walk of the address space
+    found 803 write-combined private allocations of 32 MB (8.4 GB) and 47 of 64 MB (3 GB) that no count of the
+    runtime's explains, going with the host lists alive (~1,750; with the list cap making and letting go ~230 lists a
+    frame, 5,000-6,600 alive and private memory 9 GB higher). With the switch a list takes an allocator from a shared
+    pool (or a new one) when it is opened for recording and holds it while it records, is closed and is in flight;
+    once its submission has run (`recycle` is called only for submissions waited for, so the fence passed) or if it
+    never ran, the allocator is reset and goes back to the pool, and the list waits idle, closed, holding none (a
+    closed list can be reset on any allocator). An allocator goes into the pool only from where the path without the
+    switch resets it already, so none taken from it can hold work that still runs (resetting one that does is a
+    removed device). The pool keeps at most `VEXPORT_SHARED_ALLOCATORS_KEEP` (256) allocators and
+    `VEXPORT_SHARED_ALLOCATORS_CALLS` (2,000,000) title calls' worth (the most calls one recording put into each
+    stands for its size, as D3D12 does not say an allocator's bytes; not measured yet what a call costs the driver);
+    past either the largest go first, and those not taken for 30 s go; a quarter of both while the PC is short of
+    memory. Allocators held by lists in flight are not bounded (that would stall the title). Preludes keep their own
+    (their pool, `VEXPORT_PRELUDE_POOL`). Decided once at the start. The memory lines add a command allocator line:
+    shared allocators alive, pooled, held by lists, and made, taken, given back and let go a second. Not measured
+    yet; a run should show allocators alive near the lists recording and in flight plus the pool (hundreds, not the
+    ~1,750 host lists), few made a second once warm, and the 32 MB write-combined allocations of the map walk fewer
+    by as much.
   - `VEXPORT_PIPELINES_AHEAD_CAP` (`pipeline/ahead.rs` `begin`): at most `VEXPORT_PIPELINES_AHEAD_MOST` (1500) of
     the early list made ahead, in the book's order (the order the title first created them). The book does not
     say which area a pipeline is drawn in, so "the current area's only" cannot be picked from it yet.

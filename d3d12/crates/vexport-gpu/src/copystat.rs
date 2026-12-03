@@ -797,6 +797,36 @@ fn log_driver_estimate(private: u64) {
         ahead[4],
         ahead[5],
     );
+    log_allocators(lists);
+}
+
+/// The command allocator line, with the memory lines: without `VEXPORT_SHARED_ALLOCATORS` one per host list (and
+/// one per prelude); with it the shared ones (`crate::host::allocators`) alive, pooled, held by lists (recording,
+/// closed or in flight), and made, taken, given back and let go a second since the last line.
+fn log_allocators(lists: u64) {
+    if !crate::host::shared_allocators() {
+        tracing::info!(
+            "command allocators: one of its own per host list ({lists} alive) and per prelude (VEXPORT_SHARED_ALLOCATORS off)"
+        );
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; 4])>> = std::sync::Mutex::new(None);
+    let c = crate::host::allocators::counts();
+    let now = std::time::Instant::now();
+    let since = [c[3], c[4], c[5], c[6]];
+    let rates = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, before) = last.replace((now, since)).unwrap_or((now, [0; 4]));
+        let secs = now.duration_since(at).as_secs_f64();
+        let rate = |i: usize| if secs > 0.0 { (since[i] - before[i]) as f64 / secs } else { 0.0 };
+        [rate(0), rate(1), rate(2), rate(3)]
+    };
+    tracing::info!(
+        "command allocators (VEXPORT_SHARED_ALLOCATORS): {} alive, {} pooled, {} held by lists recording, closed or in flight \
+         ({lists} host lists alive); a second: {:.1} made, {:.1} taken from the pool, {:.1} given back, {:.1} let go; since \
+         the start {} made, {} let go",
+        c[0], c[1], c[2], rates[0], rates[1], rates[2], rates[3], c[3], c[6]
+    );
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
