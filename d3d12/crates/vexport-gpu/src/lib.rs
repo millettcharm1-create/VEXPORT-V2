@@ -38,6 +38,9 @@ mod placement;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// Who made the big private allocations the memory map lists (`VEXPORT_BIG_ALLOC_TRACE`).
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+mod bigalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -152,6 +155,19 @@ pub use host::on_failure;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
+}
+
+/// Starts the trace of big private allocations (`bigalloc`) that names their owners on the memory map's line,
+/// unless `VEXPORT_BIG_ALLOC_TRACE=0` or `VEXPORT_MEMORY_MAP=0`; `VEXPORT_BIG_ALLOC_TRACE=<n>` traces allocations
+/// of `n` MB and more (64 by default). Call it first thing in `main`, before the graphics runtime and the driver
+/// load. Returns whether the trace is on.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn trace_big_allocations() -> bool {
+    if std::env::var_os("VEXPORT_MEMORY_MAP").is_some_and(|v| v == "0") {
+        return false;
+    }
+    let value = std::env::var("VEXPORT_BIG_ALLOC_TRACE").ok();
+    bigalloc::threshold_from(value.as_deref()).is_some_and(bigalloc::install)
 }
 
 /// What the frame is at (`copystat::phase`), for the sampling profiler.

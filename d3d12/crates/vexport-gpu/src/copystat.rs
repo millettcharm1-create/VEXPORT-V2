@@ -743,6 +743,29 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+    // Who made those of the trace's threshold and more (`crate::bigalloc`, `VEXPORT_BIG_ALLOC_TRACE`): the
+    // first frame outside the system's allocation path, who called it and the thread, grouped by size and owner.
+    if let Some(min) = crate::bigalloc::threshold() {
+        let big: Vec<(usize, u64)> = by_allocation
+            .iter()
+            .filter(|(base, _)| whole.get(base).copied().unwrap_or(0) >= min)
+            .map(|(&base, &(_, bytes))| (base, bytes))
+            .collect();
+        let asked: Vec<(usize, usize)> = big.iter().map(|b| (b.0, whole.get(&b.0).copied().unwrap_or(0))).collect();
+        let mut owners = crate::bigalloc::owners(&asked);
+        let list: Vec<(usize, u64, Option<crate::bigalloc::Owner>)> = big
+            .iter()
+            .map(|&(base, bytes)| (whole.get(&base).copied().unwrap_or(0), bytes, owners.remove(&base)))
+            .collect();
+        let lines = crate::bigalloc::group_owners(&list);
+        tracing::info!(
+            "memory map, owners of the {} private allocations of {} MB and more ({} traced since the start): {}",
+            list.len(),
+            min >> 20,
+            crate::bigalloc::traced().0,
+            if lines.is_empty() { "none".to_string() } else { lines.join("; ") }
+        );
+    }
 }
 
 /// The title's own private memory (its heaps at console addresses) as the last walk of the map found it

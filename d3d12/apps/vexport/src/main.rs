@@ -189,6 +189,10 @@ fn main() -> Result<()> {
     // Vexport's settings names (VEXPORT_X for VEXPORT_X), before any thread starts.
     vexport::apply_settings_names();
     vexport_core::logging::init("info");
+    // Who makes the big private allocations, for the memory map's line (diagnostics builds; before the
+    // graphics runtime and the driver load).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    vexport_gpu::trace_big_allocations();
     // The audio recorder `run` starts for `VEXPORT_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if vexport_hle::modules::audio::capture::child() {
