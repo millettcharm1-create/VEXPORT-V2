@@ -36,6 +36,8 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// Taken from the requested list: a draw waits for it (`super::gate`).
+    wanted: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -180,6 +182,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -650,7 +653,11 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self.requested.pop_front();
+            if let Some(p) = &p {
+                p.wanted.store(true, Ordering::Relaxed);
+            }
+            p = p.or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -794,7 +801,12 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only, slow_only);
+                        // The PC's free memory first (`VEXPORT_PIPELINE_MEMORY_GATE`; off: at once): passes over the
+                        // screen and pipelines a draw asked for are the ones waited for.
+                        let wanted = screens_only || p.wanted.load(Ordering::Relaxed);
+                        let admitted = super::gate::admit(wanted);
                         p.make();
+                        drop(admitted);
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;

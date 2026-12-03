@@ -1239,6 +1239,7 @@ pub mod known;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
+mod gate;
 mod make;
 #[cfg(windows)]
 pub(crate) mod places;

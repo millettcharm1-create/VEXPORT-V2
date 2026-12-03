@@ -554,7 +554,23 @@ Ideas not built yet, from the measurements and the sources above:
     shared allocators alive, pooled, held by lists, and made, taken, given back and let go a second. Not measured
     yet; a run should show allocators alive near the lists recording and in flight plus the pool (hundreds, not the
     ~1,750 host lists), few made a second once warm, and the 32 MB write-combined allocations of the map walk fewer
-    by as much.
+    by as much. Measured (session play-1202-215947): 861 allocators alive, ~980 made and let go a second, the 643
+    write-combined 32 MB allocations unchanged; the title keeps most lists closed and waiting with their commands, so
+    there is little to share. Left off.
+  - `VEXPORT_PIPELINE_MEMORY_GATE=<GB>` (`pipeline/gate.rs`, `pipeline/make.rs` workers; off): a worker waits before
+    making a host pipeline until the PC's free physical memory is `<GB>` plus 1 GB for each pipeline being made; one
+    always goes when none is being made, up to 4 a draw or a pass over the screen waits for, and any after 60 s.
+    After xcl (github.com/xcl-dev/xcl, GPL-3.0, `gpu/recomp/dxc.rs` `wait_for_memory`, which keeps 6 GB of commit
+    free plus 1 GB a compile and, with its other fix, took that port from dying in the driver's pipeline compiler at
+    28.7 GB of commit to 16-17 GB); here on physical memory, which ran out on this PC while 10-20 GB of commit stayed
+    free. Before it: free memory 15.7 -> 2.4 GB in the first minute while ~5,000 pipelines were made ahead (session
+    play-1202-040835). A wait of a second or more is logged with the totals. Not measured yet: pipelines may be made
+    later (dropped draws, "SHADERS COMPILING") while memory is short.
+  - xcl's other memory finding, to check here: its driver showed the card's own heaps (64 MB pool heaps) as private
+    write-combined process memory (`HANDOFF.md`, the 28.7 GB entry). The map walk here finds 14.6 GB write-combined
+    private (643 of 32 MB, 49 of 64 MB) while the card reports ~13.3 GB of its own memory in use, so "private bytes"
+    may count card memory and overstate the PC's RAM by that much. Not checked yet: `QueryWorkingSetEx` on those
+    ranges (whether their pages are the PC's) would tell.
   - `VEXPORT_PIPELINES_AHEAD_CAP` (`pipeline/ahead.rs` `begin`): at most `VEXPORT_PIPELINES_AHEAD_MOST` (1500) of
     the early list made ahead, in the book's order (the order the title first created them). The book does not
     say which area a pipeline is drawn in, so "the current area's only" cannot be picked from it yet.

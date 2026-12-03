@@ -165,6 +165,9 @@ pub(crate) enum Strategy {
     /// Host lists hold a command allocator only while they record and run; once their submission has run it is
     /// reset and goes to a small shared pool, and idle lists hold none.
     SharedAllocators,
+    /// Pipeline workers wait for the PC's free physical memory before they make a pipeline (one at least, and
+    /// those a draw waits for, always go).
+    PipelineMemoryGate,
 }
 
 /// One row of [`TABLE`].
@@ -183,7 +186,7 @@ pub(crate) struct Row {
 }
 
 /// Every strategy. Where it is used: the function named in `what`.
-pub(crate) static TABLE: [Row; 43] = [
+pub(crate) static TABLE: [Row; 44] = [
     Row {
         strategy: Strategy::CopyBack,
         switch: "VEXPORT_COPYBACK",
@@ -570,6 +573,15 @@ pub(crate) static TABLE: [Row; 43] = [
         on_by_default: false,
         what: "command allocators are the recording's, not the host list's (host/allocators.rs): a host list takes one from a shared pool (or a new one) when it is opened for recording and holds it while it records, is closed and is in flight; once its submission has run (list.rs recycle, only for submissions waited for: the fence passed) or if it never ran, the allocator is reset and goes back to the pool, and the list waits idle, closed, holding none (list.rs IDLE; IDLE_CLOSED is not used), to be reset later on any allocator; one submitted while it holds none (the title submits a list again without a reset) is opened on an allocator and closed empty first (host.rs HostList::runnable: what it recorded before its allocator went back is refused by the driver, a device removed for an invalid call, session play-1202-213706). The pool keeps at most VEXPORT_SHARED_ALLOCATORS_KEEP (256; 8 to 4096) allocators and VEXPORT_SHARED_ALLOCATORS_CALLS (2,000,000) title calls' worth of them (the most calls one recording put into each stands for its size: what the driver holds per call is not measured yet); past either the largest go first, and those not taken for 30 s go; a quarter of both while the PC is short of memory. An allocator goes into the pool only from where the path without the switch resets it already, so nothing taken from it can hold work that runs. Lists of ours that are never let idle (copy lists, bakes) hold the one they took, as they held their own. Preludes keep their own allocators (their pool, VEXPORT_PRELUDE_POOL). Decided once at the start, so VEXPORT_AB does not switch it; the command allocator line (with the memory lines in diagnostics builds) gives allocators alive, pooled, held by lists and made a second",
         measured: "not measured yet. Before it (session play-1202-175944, RTX 5070 Ti 16 GB, 32 GB RAM): 803 write-combined private allocations of 32 MB (8.4 GB) and 47 of 64 MB (3 GB) that no count of the runtime's explains, going with the host lists alive (~1,750; 5,000-6,600 with VEXPORT_HOST_LIST_CAP, private memory 9 GB higher), each holding an allocator of its own",
+    },
+    Row {
+        strategy: Strategy::PipelineMemoryGate,
+        switch: "VEXPORT_PIPELINE_MEMORY_GATE",
+        class: None,
+        job: Job::Placement,
+        on_by_default: false,
+        what: "VEXPORT_PIPELINE_MEMORY_GATE=<GB>: a pipeline worker (pipeline/make.rs) waits before making a host pipeline until the PC's free physical memory is <GB> plus 1 GB for each pipeline being made (pipeline/gate.rs); one is always let through when none is being made, up to 4 that a draw or a pass over the screen waits for, and any after 60 s. After xcl's wait_for_memory (gpu/recomp/dxc.rs: 6 GB of free commit, 1 GB more a compile), here on physical memory, which ran out on this PC while commit stayed free. Read once at the start",
+        measured: "not measured yet. Before it (session play-1202-040835, RTX 5070 Ti 16 GB, 32 GB RAM): free memory 15.7 -> 2.4 GB in the first minute while ~5,000 pipelines were made ahead; every crash seen came with under 1 GB free",
     },
 ];
 
