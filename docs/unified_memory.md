@@ -665,6 +665,18 @@ Not taken, on purpose:
   bus. Measured here they are slower (6.4 against 20.4 fps with renderer ports 1 and 5, 2026-11-30); the direction
   of this work is the opposite (each kind of memory a home on the PC side, `policy.rs`). The in-place code stays,
   off by default.
+- **Splitting wide stores for root UAVs in the PC's memory** (`XBOX_UNIFIED_MEMORY_RESEARCH.md` step 1, Part 4.4).
+  Measured 2026-12-03 (RTX 5070 Ti, driver 621.24, `host/wide_store_tests.rs`, 16 MiB of CUSTOM write-back L0, GB/s):
+  through a root UAV, `Store4` at a lane's own 16 bytes 0.10, four `Store`s at the same 16 bytes 0.10, four `Store`s
+  each contiguous across the lanes 23.2; through a one-view descriptor table, `Store4` 22.9 and four `Store`s 23.1. So
+  the slow path is lanes writing more than one dword of their own through a root UAV, whatever the store's width: a
+  translator split (written, measured with that test, taken out) changes nothing, and the translator cannot move where
+  the title's lanes write. And no title root UAV takes that path by default: `bounded_root_srvs()`
+  (`pipeline/host.rs`, on unless `VEXPORT_ROOT_SRV_DIRECT=1`) makes every title root UAV and SRV a one-view table
+  (`draw.rs` `root_uav`, `put_table`). The root UAVs left are the runtime's own passes (`SLOT_FAULTS`, the compare,
+  hash, send and indirect passes), which write the card's memory or a few dwords. Do not set
+  `VEXPORT_ROOT_SRV_DIRECT=1` where a title root UAV can lie in the PC's memory (in place, windows in the PC's memory
+  alone, shared copies without a card side). Only NVIDIA was measured.
 - **The BAR aperture size** (item B2): in D3D12 `GPUUploadHeapSupported` is only true when the whole of the card's
   memory is visible to the CPU (the GPU upload heaps spec), so a D3D12 path that checks it cannot meet a 256 MiB
   window. The Vulkan runtime's heap-size check stays the reference for the Vulkan side.

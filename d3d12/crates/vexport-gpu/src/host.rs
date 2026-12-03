@@ -5722,6 +5722,9 @@ pub(crate) mod upcheck;
 // On the card: copies whose card side the CPU maps (`VEXPORT_WC_IN_BAR`).
 #[cfg(test)]
 mod wc_bar_tests;
+// On the card: wide stores through a root UAV into the PC's memory (`VEXPORT_SPLIT_WIDE_STORES`).
+#[cfg(test)]
+mod wide_store_tests;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
