@@ -7979,6 +7979,12 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
+        // (`VEXPORT_SHARED_ALLOCATORS`) A list that holds no allocator is closed empty on one first.
+        if allocators::shared() {
+            for run in runs {
+                run.runnable();
+            }
+        }
         let mut submitted = waits::lock(&self.submitted, if late { waits::SENT_AHEAD } else { waits::SYNC_SUBMISSION });
         // Leonida: the copies of the picture without the interface these lists recorded, in
         // submission order; the next present of their texture tags the first (`crate::fg`).
@@ -9109,6 +9115,38 @@ impl HostList {
         if let Some(pooled) = taken {
             // SAFETY: as this function's callers promise.
             unsafe { allocators::give(pooled, self.calls.swap(0, Ordering::Relaxed)) };
+        }
+    }
+
+    /// (`VEXPORT_SHARED_ALLOCATORS`) Before the list is sent: one that holds no allocator (it waits closed since
+    /// [`HostList::reset_idle`], or was made and closed for a title's list, `crate::list::fresh_closed`) still has
+    /// what it recorded before its allocator went back, and the driver refuses it: "the command allocator was reset
+    /// after the command list was recorded", the device removed for an invalid call (session play-1202-213706, frame
+    /// 2; `crate::list` test `shared_allocators_keep_every_list_valid` with the debug layer). It happens when the
+    /// title submits a list again without resetting it. Such a list has nothing to run (its steps went at its
+    /// reset), so it is opened on an allocator of the pool's and closed empty, as the path without the switch
+    /// leaves it; it then holds the allocator until it has run, as any list sent. Holding none, it is not in flight.
+    pub(crate) fn runnable(&self) {
+        let mut slot = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() || self.allocator.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let made = allocators::take(&host.device).and_then(|pooled| {
+            // SAFETY: a closed list of ours that runs nowhere (it holds no allocator); the allocator is reset and
+            // no other list records into it.
+            unsafe {
+                self.list.Reset(&pooled.allocator, None)?;
+                self.list.Close()?;
+            }
+            Ok(pooled)
+        });
+        match made {
+            Ok(pooled) => {
+                *slot = Some(pooled);
+                allocators::EMPTY_RUNS.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => fail(format_args!("a host command list without an allocator could not be closed empty ({e})")),
         }
     }
 

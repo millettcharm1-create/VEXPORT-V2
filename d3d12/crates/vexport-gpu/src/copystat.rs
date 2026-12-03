@@ -847,8 +847,8 @@ fn log_allocators(lists: u64) {
     tracing::info!(
         "command allocators (VEXPORT_SHARED_ALLOCATORS): {} alive, {} pooled, {} held by lists recording, closed or in flight \
          ({lists} host lists alive); a second: {:.1} made, {:.1} taken from the pool, {:.1} given back, {:.1} let go; since \
-         the start {} made, {} let go",
-        c[0], c[1], c[2], rates[0], rates[1], rates[2], rates[3], c[3], c[6]
+         the start {} made, {} let go, {} lists sent without one closed empty on one first",
+        c[0], c[1], c[2], rates[0], rates[1], rates[2], rates[3], c[3], c[6], c[7]
     );
 }
 

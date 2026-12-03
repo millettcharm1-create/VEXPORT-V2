@@ -3137,6 +3137,48 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    /// (`VEXPORT_SHARED_ALLOCATORS`) The host side of a title list through the ways it takes, with the debug layer
+    /// watching: made, recorded, run, recycled (its allocator back to the pool), handed closed to the title's list,
+    /// submitted again as it is (a title list run twice without a reset), reset onto another allocator, run, recycled.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "wants VEXPORT_SHARED_ALLOCATORS=1 VEXPORT_D3D12_DEBUG=1, a diagnostics build and a process of its own"]
+    fn shared_allocators_keep_every_list_valid() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device; shared allocators not tested");
+            return;
+        };
+        assert!(crate::host::shared_allocators(), "run with VEXPORT_SHARED_ALLOCATORS=1");
+        let run = |list: crate::host::HostList| {
+            host.execute(&[&list]);
+            recycle(vec![Detached { host: list, _uploads: Vec::new(), _state: Default::default() }], &[0]);
+        };
+        let record = |list: &crate::host::HostList| {
+            // SAFETY: an open list of ours.
+            unsafe { list.list.ClearState(None) };
+            list.close();
+        };
+        for round in 0..3 {
+            // As a cut or the pass ahead of a frame takes one: open.
+            let open = fresh_list().expect("a host list");
+            record(&open);
+            run(open);
+            assert_eq!(host.log_messages(), None, "round {round}: a list made or taken open");
+            // As a title's list gets one at its submission: closed, and it runs as it is if the title submits it
+            // again without a reset.
+            let closed = fresh_closed().expect("a closed host list");
+            let busy = fresh_list().expect("another, recording on what the pool had");
+            host.execute(&[&closed]);
+            assert_eq!(host.log_messages(), None, "round {round}: a closed list run again without a reset");
+            closed.reset();
+            record(&closed);
+            record(&busy);
+            run(closed);
+            run(busy);
+            assert_eq!(host.log_messages(), None, "round {round}: a closed list reset onto an allocator");
+        }
+    }
+
     /// A 2D texture's [`Shape`].
     fn flat(format: u32, side: u32, levels: u32) -> Shape {
         Shape { format, width: u64::from(side), height: side, depth_or_array: 1, levels, volume: false }

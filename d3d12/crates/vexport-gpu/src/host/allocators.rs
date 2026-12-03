@@ -26,7 +26,10 @@
 //!
 //! An allocator goes into the pool only from where the path without the switch resets it already
 //! (`HostList::reset`, `HostList::reset_idle`, a list just made and closed empty): nothing that runs is ever in one
-//! taken from the pool. Decided once at the start (the idle lists are kept open or closed by it), so `VEXPORT_AB`
+//! taken from the pool. A list holding none keeps what it recorded before its allocator went back, which the driver
+//! refuses to run ("the command allocator was reset after the command list was recorded", a device removed for an
+//! invalid call: session play-1202-213706); one sent so (the title submits a list again without a reset) is closed
+//! empty on an allocator first (`HostList::runnable`, at every submission). Decided once at the start (the idle lists are kept open or closed by it), so `VEXPORT_AB`
 //! does not switch it.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -77,6 +80,10 @@ static ALIVE: AtomicU64 = AtomicU64::new(0);
 
 /// Since the start: allocators made, taken from the pool, given back to it, and let go by it.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the start: lists sent while holding no allocator, closed empty on one first (`HostList::runnable`): a
+/// title's list submitted again without a reset.
+pub(crate) static EMPTY_RUNS: AtomicU64 = AtomicU64::new(0);
 
 /// Allocators no list holds, reset, the last given back on top.
 static POOL: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
@@ -177,7 +184,7 @@ impl Sizes for Pooled {
 /// For the memory line: shared allocators alive, pooled, held by lists (recording, closed or in flight), and since
 /// the start made, taken from the pool, given back and let go.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn counts() -> [u64; 7] {
+pub(crate) fn counts() -> [u64; 8] {
     let alive = ALIVE.load(Relaxed);
     let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
     [
@@ -188,6 +195,7 @@ pub(crate) fn counts() -> [u64; 7] {
         COUNTS[1].load(Relaxed),
         COUNTS[2].load(Relaxed),
         COUNTS[3].load(Relaxed),
+        EMPTY_RUNS.load(Relaxed),
     ]
 }
 

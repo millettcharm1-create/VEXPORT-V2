@@ -542,7 +542,14 @@ Ideas not built yet, from the measurements and the sources above:
     `VEXPORT_SHARED_ALLOCATORS_CALLS` (2,000,000) title calls' worth (the most calls one recording put into each
     stands for its size, as D3D12 does not say an allocator's bytes; not measured yet what a call costs the driver);
     past either the largest go first, and those not taken for 30 s go; a quarter of both while the PC is short of
-    memory. Allocators held by lists in flight are not bounded (that would stall the title). Preludes keep their own
+    memory. Allocators held by lists in flight are not bounded (that would stall the title). A list waiting
+    without an allocator still holds what it recorded before its allocator went back, and the driver refuses to
+    run it: the first run with the switch (session play-1202-213706, frame 2) lost the device for an invalid call,
+    and the debug layer names it, "the command allocator was reset after the command list was recorded" (`list.rs`
+    test `shared_allocators_keep_every_list_valid`, `VEXPORT_SHARED_ALLOCATORS=1 VEXPORT_D3D12_DEBUG=1`). It comes
+    when the title submits a list again without resetting it; such a list is now opened on an allocator of the
+    pool's and closed empty at its submission (`HostList::runnable`), as the path without the switch leaves it,
+    counted on the allocator line. Preludes keep their own
     (their pool, `VEXPORT_PRELUDE_POOL`). Decided once at the start. The memory lines add a command allocator line:
     shared allocators alive, pooled, held by lists, and made, taken, given back and let go a second. Not measured
     yet; a run should show allocators alive near the lists recording and in flight plus the pool (hundreds, not the
