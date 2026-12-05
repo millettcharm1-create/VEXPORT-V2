@@ -403,6 +403,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            #[cfg(windows)]
+            crate::allocsites::made(at, layout.size());
         }
         at
     }
@@ -413,6 +415,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            #[cfg(windows)]
+            crate::allocsites::made(at, layout.size());
         }
         at
     }
@@ -420,6 +424,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
         own(layout.size(), false);
         big(at, layout.size(), false);
+        #[cfg(windows)]
+        crate::allocsites::gone(at);
         // SAFETY: the caller's contract, passed on.
         unsafe { INNER.dealloc(at, layout) };
     }
@@ -432,6 +438,11 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             own(size, true);
             big(at, layout.size(), false);
             big(moved, size, true);
+            #[cfg(windows)]
+            {
+                crate::allocsites::gone(at);
+                crate::allocsites::made(moved, size);
+            }
         }
         moved
     }
@@ -717,6 +728,7 @@ fn log_memory_map() {
             by_allocation.entry(r.0).or_insert((k, 0)).1 += r.2 as u64;
         }
     }
+    log_write_combined_where(&regions, &by_allocation, kind);
     let mut groups: HashMap<(usize, usize), (u64, u64)> = HashMap::new();
     for (base, &(k, bytes)) in &by_allocation {
         let group = groups.entry((k, whole.get(base).copied().unwrap_or(0))).or_default();
@@ -768,6 +780,76 @@ fn log_memory_map() {
     }
 }
 
+/// Of the private write-combined allocations the walk found (`by_allocation` kind 5), how many bytes lie in the
+/// card's memory and how many in the PC's ([`crate::wcwhere`]): the driver maps both the same way (private,
+/// read-write write-combined, and in the working set as `QueryWorkingSetEx` sees it), so the walk's "in memory" counts
+/// the card's as the PC's. Measured on the RTX 5070 Ti (driver 621.24, `wcwhere` test): UPLOAD, CUSTOM L0
+/// write-combine and GPU_UPLOAD buffers the driver put in the card read a 4 KiB page in 67-73 µs, those in the PC's
+/// memory in 10-13 µs. One resident page of each allocation is read (up to four looked at); an allocation with none
+/// resident, or whose pages cannot be read, is "not told". Takes about 0.1 ms an allocation, on the walk's thread.
+fn log_write_combined_where(
+    regions: &[(usize, usize, usize, bool, u32, u32)],
+    by_allocation: &HashMap<usize, (usize, u64)>,
+    kind: impl Fn(&(usize, usize, usize, bool, u32, u32)) -> usize,
+) {
+    let started = std::time::Instant::now();
+    // Each write-combined allocation's first committed region.
+    let mut first: HashMap<usize, (usize, usize)> = HashMap::new();
+    for r in regions.iter().filter(|r| r.3 && kind(r) == 5) {
+        first.entry(r.0).or_insert((r.1, r.2));
+    }
+    // Bytes and allocations: the card's, the PC's, not told.
+    let mut bytes = [0u64; 3];
+    let mut count = [0u64; 3];
+    let mut slowest_pc = 0u64;
+    let mut fastest_card = u64::MAX;
+    for (base, &(k, committed)) in by_allocation {
+        if k != 5 {
+            continue;
+        }
+        let Some(&(start, size)) = first.get(base) else { continue };
+        let page = |i: usize| (start + size / 4 * i) & !(crate::wcwhere::PROBE - 1);
+        let ns = (0..4)
+            .map(page)
+            .filter(|&p| p + crate::wcwhere::PROBE <= start + size && crate::wcwhere::resident(p))
+            .find_map(crate::wcwhere::read_ns);
+        let at = match ns {
+            Some(ns) if crate::wcwhere::on_card(ns) => {
+                fastest_card = fastest_card.min(ns);
+                0
+            }
+            Some(ns) => {
+                slowest_pc = slowest_pc.max(ns);
+                1
+            }
+            None => 2,
+        };
+        bytes[at] += committed;
+        count[at] += 1;
+    }
+    if count.iter().sum::<u64>() == 0 {
+        return;
+    }
+    let us = |ns: u64| if ns == 0 || ns == u64::MAX { "-".to_string() } else { format!("{:.0}", ns as f64 / 1e3) };
+    tracing::info!(
+        "memory map, write-combined private allocations by where they lie (crate::wcwhere: a 4 KiB read over {} µs is          the card's through the BAR): the card's {} MB in {} (fastest read {} µs), the PC's {} MB in {} (slowest read {}          µs), not told {} MB in {}; {} ms. The card's are counted in private bytes and as in memory above, but are not          the PC's RAM",
+        crate::wcwhere::CARD_NS / 1000,
+        bytes[0] >> 20,
+        count[0],
+        us(fastest_card),
+        bytes[1] >> 20,
+        count[1],
+        us(slowest_pc),
+        bytes[2] >> 20,
+        count[2],
+        started.elapsed().as_millis()
+    );
+    WC_ON_CARD.store(bytes[0], Relaxed);
+}
+
+/// The private write-combined bytes the last walk found in the card's memory ([`log_write_combined_where`]).
+static WC_ON_CARD: AtomicU64 = AtomicU64::new(0);
+
 /// The title's own private memory (its heaps at console addresses) as the last walk of the map found it
 /// ([`log_memory_map`]), and how many walks there were: the estimate of what the driver holds takes it out of the
 /// process's private bytes.
@@ -803,14 +885,26 @@ fn log_driver_estimate(private: u64) {
     let estimate = if walks == 0 {
         "not known before the first walk of the map".to_owned()
     } else {
-        format!("{:.0} MB", mb(private.saturating_sub(counted)))
+        format!("{:.0} MB", mb(private.saturating_sub(counted).saturating_sub(device[5])))
+    };
+    // Private bytes count card memory the process maps too (`crate::wcwhere`, measured: a 256 MB UPLOAD buffer the
+    // driver put in the card, +256 MB private): what is left once the last walk's card part is out is closer to the
+    // PC's RAM. The device's own upload buffers the driver put in the card (`device[5]`, census) are among that card
+    // part, so here they are taken out once, with it.
+    let on_card = WC_ON_CARD.load(Relaxed);
+    let estimate_pc = if walks == 0 {
+        "not known before the first walk of the map".to_owned()
+    } else {
+        format!("{:.0} MB", mb(private.saturating_sub(counted).saturating_sub(on_card)))
     };
     tracing::info!(
-        "memory the driver holds (estimate): {estimate} = {:.0} MB private - {:.0} MB the title's heaps (walks of the map: {walks})          - {:.0} MB our own allocations - {:.0} MB the device holds in the PC's memory (census; beside it {:.0} MB in card memory          the CPU maps, {:.0} MB in the card's own, not private); host lists: {lists} alive, {idle} idle, {closed} closed waiting,          the rest held by title lists or in flight, {} spare preludes, {cap_let_go} let go by VEXPORT_HOST_LIST_CAP since the start;          pipelines made ahead: {} handed to the workers, {} given to the title, {} left out by VEXPORT_PIPELINES_AHEAD_CAP, {} let go          by VEXPORT_PIPELINES_AHEAD_LET_GO, {} waiting for the title",
+        "memory the driver holds (estimate): {estimate}, of it in the PC's memory {estimate_pc} (without the {:.0} MB of          write-combined allocations the last walk read as the card's, crate::wcwhere) = {:.0} MB private - {:.0} MB the title's heaps (walks of the map: {walks})          - {:.0} MB our own allocations - {:.0} MB the device holds in the PC's memory (census; beside it {:.0} MB of the PC's kind the driver put in the card, {:.0} MB in card memory          the CPU maps, counted in private bytes too, {:.0} MB in the card's own, not private); host lists: {lists} alive, {idle} idle, {closed} closed waiting,          the rest held by title lists or in flight, {} spare preludes, {cap_let_go} let go by VEXPORT_HOST_LIST_CAP since the start;          pipelines made ahead: {} handed to the workers, {} given to the title, {} left out by VEXPORT_PIPELINES_AHEAD_CAP, {} let go          by VEXPORT_PIPELINES_AHEAD_LET_GO, {} waiting for the title",
+        mb(on_card),
         mb(private),
         mb(title),
         mb(own),
         mb(device[2]),
+        mb(device[5]),
         mb(device[1]),
         mb(device[0]),
         crate::host::spare_preludes(),
@@ -899,13 +993,18 @@ fn log_memory() {
         }
     }
     let kept = crate::pipeline::kept();
+    let code = crate::pipeline::code_counts();
+    let containers = crate::pipeline::container_counts();
     tracing::info!(
-        "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
+        "memory kept beside the lines below: {} shader containers {:.0} MB held (VEXPORT_SHADER_CONTAINER_LET_GO: {}          let go and {} read back since the start), {} translations {:.0} MB of DXIL held (VEXPORT_SHADER_CODE_LET_GO:          {} let go and {} taken again from the shader cache since the start); the pipeline library's file {:.0} MB          (its last save wrote {:.0} MB)",
         kept[0],
         mb(kept[1]),
+        containers[0],
+        containers[1],
         kept[2],
         mb(kept[3]),
+        code[0],
+        code[1],
         mb(kept[4]),
         mb(kept[5]),
     );
@@ -1072,6 +1171,13 @@ fn log_memory() {
         mb(own[3]),
         own[7],
     );
+    #[cfg(windows)]
+    {
+        crate::allocsites::init();
+        if crate::allocsites::on() {
+            tracing::info!("{}", crate::allocsites::text(16));
+        }
+    }
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.

@@ -5,9 +5,12 @@
 #   scripts\build-nvidia.ps1 -NoDlss    without DLSS even then
 #   scripts\build-nvidia.ps1 -DlssSdk <your checkout of github.com/NVIDIA/DLSS>
 # A build with DLSS links NVIDIA's loader library: it is for your own use, not for passing on.
+#   scripts\build-nvidia.ps1 -Profile play   the same code and switches, optimized across crates (thin LTO, one
+#                                       code unit per crate; several minutes): target\play\vexport.exe
 param(
     [string]$DlssSdk,
-    [switch]$NoDlss
+    [switch]$NoDlss,
+    [ValidateSet('diag', 'play')][string]$Profile = 'diag'
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $DlssSdk) { $DlssSdk = Join-Path $root 'nvidia-sdk\DLSS' }
@@ -21,7 +24,10 @@ if (-not $NoDlss -and (Test-Path (Join-Path $DlssSdk 'lib\Windows_x86_64\x64\nvs
 } else {
     Write-Host 'Building without DLSS (Get-NVIDIA-DLSS.cmd fetches its files; without them the picture is stretched to the screen)'
 }
+# The play build is for this PC only: its code may use every instruction this CPU has (target-cpu=native).
+# It runs on no other CPU, so it is not one to pass on.
+if ($Profile -eq 'play') { $env:RUSTFLAGS = ("$env:RUSTFLAGS -C target-cpu=native").Trim() }
 Push-Location $root
-try { cargo build --locked --profile diag -p vexport --features $features } finally { Pop-Location }
-if ($LASTEXITCODE -eq 0) { Set-Content -Path (Join-Path $root 'target\diag\built-with.txt') -Value $features -Encoding ascii }
-if ($LASTEXITCODE -eq 0) { Write-Host "Built: $(Join-Path $root 'target\diag\vexport.exe'). Next: scripts\play-nvidia.ps1 -Exe <your copy's executable>" }
+try { cargo build --locked --profile $Profile -p vexport --features $features } finally { Pop-Location }
+if ($LASTEXITCODE -eq 0) { Set-Content -Path (Join-Path $root "target\$Profile\built-with.txt") -Value $features -Encoding ascii }
+if ($LASTEXITCODE -eq 0) { Write-Host "Built: $(Join-Path $root "target\$Profile\vexport.exe"). Next: scripts\play-nvidia.ps1 -Exe <your copy's executable>" }

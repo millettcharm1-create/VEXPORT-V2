@@ -342,6 +342,9 @@ impl Files {
     /// Reads at `offset`; as [`FileExt::seek_read`].
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+        // Physical pages committed on first use (`VEXPORT_LAZY_PAGES`): the kernel's write would
+        // fail on them (error 998), not fault, whichever way the file is read.
+        super::xmem::lazy_ensure(out.as_ptr() as usize, out.len());
         let flags = match self.io {
             Io::One | Io::Handles => 0,
             Io::Overlapped => FILE_FLAG_OVERLAPPED,
@@ -634,7 +637,14 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // `VEXPORT_DSTORAGE_WORKERS=<n>` (1 to the processors; unset: one a logical processor). Each worker keeps
+        // allocator memory of its own for its requests' buffers: play-1203-115914's trace named 1.8 GB of the
+        // allocator's 1 GB arenas on the DirectStorage and texture threads.
+        let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("VEXPORT_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(processors, |n| n.clamp(1, processors));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -643,7 +653,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, below_normal = priority_below(), "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -777,15 +787,72 @@ pub(crate) mod stream_log {
     }
 }
 
+/// Times a worker gave its freed buffers back (`VEXPORT_DSTORAGE_COLLECT`).
+static COLLECTS: AtomicU64 = AtomicU64::new(0);
+
+/// `VEXPORT_DSTORAGE_COLLECT=1`, off by default (see [`work`]).
+fn collect_when_idle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VEXPORT_DSTORAGE_COLLECT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("dstorage: idle workers give their freed buffers back (VEXPORT_DSTORAGE_COLLECT=1)");
+        }
+        on
+    })
+}
+
+/// `VEXPORT_DSTORAGE_PRIORITY=below` (unset: normal): the workers run below normal priority, so the threads that
+/// make frames (the title's, which run at normal, and the submitting thread, above it) are given the processors
+/// first and the reads take what is left. The console decompresses in hardware; here a worker per logical processor
+/// inflates and unpacks BCPack, and driving fast (play-1204-093538) the reads' time rose from 34 to 266 ms a frame,
+/// the frames from 45 to 80 ms, the lists' steps and their joining with them (the longest of each ~490 ms in the same
+/// second): every processor was the reads'. Below normal they still run on every processor nothing else wants.
+fn priority_below() -> bool {
+    static BELOW: OnceLock<bool> = OnceLock::new();
+    *BELOW.get_or_init(|| priority_below_of(std::env::var("VEXPORT_DSTORAGE_PRIORITY").ok().as_deref()))
+}
+
+fn priority_below_of(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("below"))
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    if priority_below() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: the pseudo-handle of the calling thread, always valid.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+    // `VEXPORT_DSTORAGE_COLLECT=1`: a worker that runs out of work after doing some gives its freed buffers back
+    // (`vexport_gpu::allocator_collect`), at most every `COLLECT_EVERY`. Its requests take buffers of the source's
+    // and the destination's size each, and mimalloc keeps what a thread freed until that thread allocates again:
+    // 16 idle workers held 6.3 GB of arenas against 1.7 GB of the runtime's live allocations (play-1203-104510).
+    const COLLECT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+    let collect = collect_when_idle();
+    let (mut worked, mut collected) = (false, std::time::Instant::now());
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            if collect && worked {
+                let since = collected.elapsed();
+                if since >= COLLECT_EVERY {
+                    drop(lanes);
+                    vexport_gpu::allocator_collect();
+                    COLLECTS.fetch_add(1, Ordering::Relaxed);
+                    (worked, collected) = (false, std::time::Instant::now());
+                    lanes = scheduler.lock();
+                    continue;
+                }
+                // Too soon after the last: wait for work, or for the time to collect.
+                lanes = scheduler.work.wait_timeout(lanes, COLLECT_EVERY - since).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        worked = true;
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = vexport_gpu::timeline::span("streaming: a request");
@@ -834,6 +901,13 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            if collect_when_idle() {
+                tracing::info!(
+                    collects = COLLECTS.swap(0, Ordering::Relaxed),
+                    "dstorage: idle workers gave their freed buffers back in the last {:.1} s (VEXPORT_DSTORAGE_COLLECT)",
+                    elapsed.as_secs_f64()
+                );
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1470,6 +1544,37 @@ fn glyph_movie(request: &Request) -> Option<&'static [u8]> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if libdeflate_on() {
+        if let Some(written) = inflate_libdeflate(source, out) {
+            return Ok(written);
+        }
+    }
+    inflate_zlib_rs(source, out)
+}
+
+/// `VEXPORT_INFLATE=libdeflate` (unset: zlib-rs alone): zlib requests are inflated by libdeflate first, a decoder
+/// made for whole buffers of known size, which DirectStorage's are; a stream it refuses goes to zlib-rs as before,
+/// so what is accepted and what is written stays zlib-rs's for anything libdeflate does not decode. Driving fast
+/// (play-1204-093538) inflating took 71 ms a frame of the workers' time.
+fn libdeflate_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| libdeflate_of(std::env::var("VEXPORT_INFLATE").ok().as_deref()))
+}
+
+fn libdeflate_of(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("libdeflate"))
+}
+
+/// The bytes written, or `None` if libdeflate refuses the stream (bad data, or more than `out` holds).
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Option<usize> {
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    DECOMPRESSOR.with_borrow_mut(|d| d.zlib_decompress(source, out).ok())
+}
+
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1657,6 +1762,7 @@ fn into_destination(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
+        super::xmem::kernel_target(request.destination as usize, len);
         let writing = vexport_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
@@ -1820,6 +1926,88 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    /// Speed of the two inflaters on 64 KiB blocks (`cargo test --release -p vexport-hle inflate_speed -- --ignored
+    /// --nocapture`).
+    #[test]
+    #[ignore]
+    fn inflate_speed() {
+        let mut seed = 7u32;
+        let plain: Vec<u8> = (0..65_536)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                if i % 4 == 0 { (seed >> 16) as u8 } else { (i % 37) as u8 }
+            })
+            .collect();
+        let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut packed = vec![0u8; c.zlib_compress_bound(plain.len())];
+        let n = c.zlib_compress(&plain, &mut packed).unwrap();
+        packed.truncate(n);
+        let mut out = vec![0u8; plain.len()];
+        let rounds = 4000;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            super::inflate_zlib_rs(&packed, &mut out).unwrap();
+        }
+        let z = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            super::inflate_libdeflate(&packed, &mut out).unwrap();
+        }
+        let l = t.elapsed();
+        let mb = (plain.len() * rounds) as f64 / 1e6;
+        println!("zlib-rs {:.0} MB/s, libdeflate {:.0} MB/s", mb / z.as_secs_f64(), mb / l.as_secs_f64());
+    }
+
+    /// libdeflate writes what zlib-rs writes, and refuses what zlib-rs refuses (which then goes to zlib-rs).
+    #[test]
+    fn libdeflate_inflates_as_zlib_rs_does() {
+        assert!(super::libdeflate_of(Some("libdeflate")));
+        assert!(!super::libdeflate_of(None));
+        assert!(!super::libdeflate_of(Some("zlib")));
+        // Text-like, repetitive and random-looking input, several sizes.
+        let mut seed = 0x1234_5678u32;
+        for size in [0usize, 1, 100, 4096, 65_536, 1 << 20] {
+            let plain: Vec<u8> = (0..size)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    if i % 3 == 0 { (seed >> 16) as u8 } else { (i % 61) as u8 }
+                })
+                .collect();
+            let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+            let mut packed = vec![0u8; c.zlib_compress_bound(plain.len())];
+            let n = c.zlib_compress(&plain, &mut packed).unwrap();
+            packed.truncate(n);
+            let mut a = vec![0u8; plain.len()];
+            let mut b = vec![0u8; plain.len()];
+            assert_eq!(super::inflate_libdeflate(&packed, &mut a), Some(plain.len()));
+            assert_eq!(super::inflate_zlib_rs(&packed, &mut b), Ok(plain.len()));
+            assert_eq!(a, plain);
+            assert_eq!(b, plain);
+            // A larger destination: the same bytes and count.
+            let mut larger = vec![0u8; plain.len() + 64];
+            assert_eq!(super::inflate_libdeflate(&packed, &mut larger), Some(plain.len()));
+            assert_eq!(&larger[..plain.len()], &plain[..]);
+            if size >= 100 {
+                // Too small a destination, and a cut stream: refused by both.
+                let mut small = vec![0u8; plain.len() - 1];
+                assert_eq!(super::inflate_libdeflate(&packed, &mut small), None);
+                assert!(super::inflate_zlib_rs(&packed, &mut small).is_err());
+                let mut out = vec![0u8; plain.len()];
+                assert_eq!(super::inflate_libdeflate(&packed[..packed.len() / 2], &mut out), None);
+                assert!(super::inflate_zlib_rs(&packed[..packed.len() / 2], &mut out).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn the_workers_priority_is_below_only_when_asked() {
+        assert!(!super::priority_below_of(None));
+        assert!(!super::priority_below_of(Some("normal")));
+        assert!(!super::priority_below_of(Some("")));
+        assert!(super::priority_below_of(Some("below")));
+        assert!(super::priority_below_of(Some(" Below ")));
+    }
+
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 

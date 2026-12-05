@@ -1069,6 +1069,43 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
     Some((start, stop - start, section, (start as i128 - delta) as u64))
 }
 
+/// The part of `[lo, hi)` that is the same run of a committed section as the ask `[at, end)`
+/// ([`stretch`], cut to `[lo, hi)`): what a window of `[lo, hi)` can be cut to and still hold the ask, read where it
+/// lies (`one_copy::one_copy_trimmed`). `None` if the ask is not one run of a committed section.
+pub(crate) fn run_within(at: u64, end: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let v = views();
+    run_within_in(&v.views, &v.sections, at, end, lo, hi)
+}
+
+fn run_within_in(
+    views: &BTreeMap<usize, (usize, usize, u64)>,
+    sections: &BTreeMap<usize, (u64, bool)>,
+    at: u64,
+    end: u64,
+    lo: u64,
+    hi: u64,
+) -> Option<(u64, u64)> {
+    let (first, bytes, section, _) = stretch_in(views, at as usize, end.saturating_sub(at) as usize)?;
+    if !sections.get(&section).is_some_and(|&(_, committed)| committed) {
+        return None;
+    }
+    let start = (first as u64).max(lo);
+    let stop = (first as u64 + bytes as u64).min(hi);
+    (start <= at && stop >= end && stop > start).then_some((start, stop - start))
+}
+
+/// Why `[at, at + len)` is not one run of a committed section, for the one-copy line: 0 no view holds its first
+/// byte (private memory, or none), 1 views hold a part of it only, 2 views of more than one place hold it, 3 one run
+/// of a section not made committed.
+pub(crate) fn not_run_kind(at: usize, len: usize) -> usize {
+    match cover(at, len) {
+        Cover::None => 0,
+        Cover::Holes => 1,
+        Cover::Scattered => 2,
+        Cover::Run(..) => 3,
+    }
+}
+
 /// Another address of the title memory `[at, at + len)`, if it is a view of
 /// the title's pages, all of it one run of a section: in a view of ours of
 /// the whole section, which is never guarded (`crate::watch`) nor changed.
@@ -1917,7 +1954,7 @@ mod texture_tests;
 
 /// One copy of the title's GPU read-only memory, through its committed sections (`VEXPORT_TITLE_ONE_COPY`).
 mod one_copy;
-pub(crate) use one_copy::{line as one_copy_line, on as one_copy_on, one_copy_for};
+pub(crate) use one_copy::{line as one_copy_line, on as one_copy_on, one_copy_for, one_copy_trimmed, trim as one_copy_trim};
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1993,6 +2030,30 @@ pub(crate) mod tests {
         assert_eq!(stretch_in(&views, at + 5 * K64, 2 * K64), None, "into the other section");
         assert_eq!(stretch_in(&views, at + 6 * K64, K64), Some((at + 6 * K64, K64, 8, 16 * K64 as u64)));
         assert_eq!(stretch_in(&views, at + 7 * K64, K64), None, "the gap");
+    }
+
+    /// A window cut to the run its ask lies in: the stretch around the ask, within the window, holding the ask; none
+    /// for an ask across two places or in a section not made committed.
+    #[test]
+    fn a_window_is_cut_to_the_run_of_its_ask() {
+        let mut views = BTreeMap::new();
+        let at = 0x7_2000_0000usize;
+        let k = K64 as u64;
+        // Window [at, at + 8 pages): pages 0-2 one run of section 9, 3-5 of section 8, 6-7 of section 7 (not
+        // committed).
+        views.insert(at, (3 * K64, 9, 10 * k));
+        views.insert(at + 3 * K64, (3 * K64, 8, 0));
+        views.insert(at + 6 * K64, (2 * K64, 7, 0));
+        let sections = BTreeMap::from([(9, (64 * k, true)), (8, (64 * k, true)), (7, (64 * k, false))]);
+        let (lo, hi) = (at as u64, at as u64 + 8 * k);
+        let a = at as u64;
+        assert_eq!(run_within_in(&views, &sections, a + 100, a + 200, lo, hi), Some((a, 3 * k)));
+        assert_eq!(run_within_in(&views, &sections, a + 4 * k, a + 5 * k, lo, hi), Some((a + 3 * k, 3 * k)));
+        // Cut to the window: a window starting inside the run.
+        assert_eq!(run_within_in(&views, &sections, a + 2 * k, a + 2 * k + 8, a + k, hi), Some((a + k, 2 * k)));
+        assert_eq!(run_within_in(&views, &sections, a + 2 * k, a + 4 * k, lo, hi), None, "two places");
+        assert_eq!(run_within_in(&views, &sections, a + 6 * k, a + 7 * k, lo, hi), None, "not committed");
+        assert_eq!(run_within_in(&views, &sections, a + 9 * k, a + 10 * k, lo, hi), None, "no view");
     }
 
     /// What the runtime forgets when memory is mapped anew.

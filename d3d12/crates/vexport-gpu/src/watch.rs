@@ -957,6 +957,33 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The most entries [`kernel_written`] offers `GetWriteWatch` in one call; a range with more written pages is asked
+/// in several. The kernel's work grows with the array it is offered, not only with what it finds: measured on the
+/// RTX 5070 Ti / Windows 11 26200 PC (`XBOX_UNIFIED_MEMORY_RESEARCH.md` 4.3), a 1 GiB range with 40,000 pages written
+/// took 2.2 ms offered an entry for every page and 1.25 ms asked with 8,192 entries a call, every page still found
+/// and reset; a 64 KiB query took 18.7 µs offered 262,144 entries and 0.28 µs offered 64.
+/// `VEXPORT_WATCH_ANSWER_MOST=<entries>` (default 8192; 0: one call offered the whole range, as before).
+fn answer_most() -> usize {
+    #[cfg(test)]
+    if let Some(most) = ANSWER_MOST_IN_TEST.get() {
+        return most;
+    }
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        match std::env::var("VEXPORT_WATCH_ANSWER_MOST").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) => usize::MAX,
+            Some(n) => n.max(1),
+            None => 8192,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own [`answer_most`] on its thread.
+    static ANSWER_MOST_IN_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(feature = "diagnostics")]
 thread_local! {
     /// Who is asking the kernel on this thread (`crate::memclass::asker`),
@@ -1001,24 +1028,60 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
-        let mut count = (last - first) * PAGE / KERNEL_PAGE;
-        if found.len() < count {
-            found.resize(count, 0);
+        let total = (last - first) * PAGE / KERNEL_PAGE;
+        if found.len() < total {
+            found.resize(total, 0);
         }
-        let mut granularity = 0;
+        let most = answer_most();
+        let end = last * PAGE;
+        let mut count = 0;
+        let mut from = first * PAGE;
+        let mut failed = false;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        // SAFETY: the answer buffer holds `count` entries.
-        let failed = unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        } != 0;
+        // The kernel is offered at most `most` entries a call (`answer_most`); a full answer means there may be more,
+        // asked for from the page after the last one reported. Only the first call can find the range unwatched: the
+        // later ones ask a part of a range it accepted, which the caller holds.
+        loop {
+            let offered = (total - count).min(most);
+            let mut got = offered;
+            let mut granularity = 0;
+            // SAFETY: `found[count..]` holds at least `offered` entries.
+            let refused = unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    from as *const _,
+                    end - from,
+                    found[count..].as_mut_ptr().cast(),
+                    &mut got,
+                    &mut granularity,
+                )
+            } != 0;
+            if refused {
+                if count == 0 && from == first * PAGE {
+                    failed = true;
+                } else {
+                    // Not expected (see above). What was found is reset already, so it is kept; the rest, not
+                    // asked, is taken as written, which costs a copy and loses nothing.
+                    tracing::warn!(from, end, "write watch: a later part of an accepted range refused; taken as written");
+                    let mut at = from;
+                    while at < end && count < total {
+                        found[count] = at;
+                        count += 1;
+                        at += KERNEL_PAGE;
+                    }
+                }
+                break;
+            }
+            count += got;
+            if got < offered || count == total {
+                break;
+            }
+            from = found[count - 1] + KERNEL_PAGE;
+            if from >= end {
+                break;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let (kernel_ns, booking) = (started.elapsed().as_nanos() as u64, std::time::Instant::now());
         #[cfg(feature = "diagnostics")]
@@ -5867,6 +5930,32 @@ fn untracked(at: usize, len: usize) -> bool {
 /// is done ([`Remapping`]) no refresh guards what is there: one that did
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
+/// xmem holds `[at, at + len)` as private write-watched memory from now on, with the bytes it showed as a view
+/// (`VEXPORT_PAGES_WATCHED`, `vexport-hle` `xmem/watched.rs`): no new contents, only another way to know what is
+/// written. What the guards keep of its blocks goes (the replacement takes their read-only protection away, and the
+/// kernel's write watch answers for them from now on), and nothing is told written: unlike a new mapping
+/// ([`title_memory_remapped`]), which sends the range again from the title's bytes and so undoes, in memory shaders
+/// write and that is not copied back, what they wrote. Returns the blocks the guards did not know unwritten (not
+/// clean, or not guarded): writes to them may not have been asked about yet, so the caller makes the write watch
+/// report them, as a guard asking would have. Called with the title's threads kept off the range.
+pub fn title_memory_became_private(at: usize, len: usize) -> Vec<usize> {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    forget_views(first, last);
+    let g = guards();
+    let unknown: Vec<usize> = (first..last).filter(|&b| !(g.protected.contains(b) && g.clean.contains(b))).collect();
+    let blocks: Vec<usize> = g.protected.range(first..last).collect();
+    for block in blocks {
+        g.protected.remove(block);
+        g.clean.remove(block);
+        PUBLISHED.clear(block);
+        PROTECTED.clear(block);
+    }
+    drop(g);
+    stay::forget(first, last);
+    keep::forget(first, last);
+    unknown
+}
+
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -6339,6 +6428,43 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// Asked with a small answer array (`answer_most`), the kernel's answer comes in several calls and is the same
+    /// as one call's: every written 4 KiB part found once, in order, and reset (asked again, nothing).
+    #[test]
+    fn the_write_watch_asked_in_parts_finds_and_resets_every_page() {
+        const PAGES: usize = 8;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let (first, last) = (p / PAGE, p / PAGE + PAGES);
+        let write = |pattern: usize| {
+            for part in (0..PAGES * PAGE / KERNEL_PAGE).filter(|k| k % pattern == 1) {
+                // SAFETY: committed pages of ours.
+                unsafe { ((p + part * KERNEL_PAGE + 8) as *mut u8).write(1) };
+            }
+        };
+        let ask = |most: Option<usize>| {
+            ANSWER_MOST_IN_TEST.set(most);
+            let found = kernel_written(first, last).expect("watched");
+            ANSWER_MOST_IN_TEST.set(None);
+            found
+        };
+        ask(None);
+        for most in [1, 3, 7, 64, 100_000] {
+            write(3);
+            let whole = ask(Some(usize::MAX));
+            write(3);
+            let parts = ask(Some(most));
+            assert_eq!(parts, whole, "asked {most} at a time");
+            assert_eq!(parts.len(), PAGES);
+            assert_eq!(ask(Some(most)), [], "reset, asked {most} at a time");
+        }
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
@@ -7419,6 +7545,25 @@ mod tests {
         unsafe { ((other + BLOCK + 8) as *mut u8).write(1) };
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
+        drop_views(section, &[guarded, other], SIZE);
+    }
+
+    /// A range that becomes private memory with the same bytes (xmem's `VEXPORT_PAGES_WATCHED`): the guards forget
+    /// it without telling any block written, and say which blocks they did not know unwritten.
+    #[test]
+    fn a_range_that_became_private_names_only_the_blocks_not_known_unwritten() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, guarded, other) = two_views(SIZE);
+        assert_eq!(guard(guarded, guarded + SIZE).map(|w| w.len()), Some(2));
+        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()), "nothing written yet");
+        // SAFETY: the guarded view, read-write once the handler has opened it.
+        unsafe { ((guarded + BLOCK + 8) as *mut u8).write(1) };
+        assert_eq!(title_memory_became_private(guarded, SIZE), vec![guarded / BLOCK + 1]);
+        {
+            let g = guards();
+            assert!(!g.protected.contains(guarded / BLOCK) && !g.clean.contains(guarded / BLOCK), "forgotten");
+        }
+        assert!(!VIEWS.any(guarded / BLOCK, (guarded + SIZE) / BLOCK));
         drop_views(section, &[guarded, other], SIZE);
     }
 

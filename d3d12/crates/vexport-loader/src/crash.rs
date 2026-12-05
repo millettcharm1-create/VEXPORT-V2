@@ -646,7 +646,7 @@ fn unwind(context: CONTEXT) -> Vec<u64> {
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    unwind_into(context, low, high, &mut frames);
+    unwind_into(context, low, high, &mut frames, false);
     frames
 }
 
@@ -657,7 +657,12 @@ pub(crate) struct Aligned16(pub(crate) CONTEXT);
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+///
+/// `strict` is for a thread that was running: a frame after the first with no
+/// function entry (a hook thunk, JIT code) ends the walk instead of taking
+/// `[rsp]` for a return address, which is only right for a leaf, and a step
+/// that does not raise `rsp` ends it too. A crash report is not strict.
+pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>, strict: bool) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
@@ -673,7 +678,16 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        // An entry with no image base (a dynamic function table's) has its unwind data relative to
+        // 0 here: the unwinder read address 0xc and the process died (the profiler sampling a
+        // thread, play-1203-204945). The stack is cut there.
+        if !entry.is_null() && image == 0 {
+            break;
+        }
         if entry.is_null() {
+            if strict && frames.len() > 1 {
+                break;
+            }
             // SAFETY: `rsp` is inside this thread's stack.
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
@@ -693,7 +707,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                 )
             };
         }
-        if context.Rip == 0 {
+        if context.Rip == 0 || (strict && context.Rsp as usize <= rsp) {
             break;
         }
         frames.push(context.Rip);

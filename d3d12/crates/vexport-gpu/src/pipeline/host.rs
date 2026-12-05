@@ -152,14 +152,18 @@ impl LinearScope {
 
     /// Whether the immediate samplers of the program with `hash` and
     /// `container` are made linear.
-    fn takes(&self, hash: &str, container: &[u8]) -> bool {
+    fn takes<C: AsRef<[u8]>>(&self, hash: &str, container: impl FnOnce() -> C) -> bool {
         match self {
             LinearScope::None => false,
             LinearScope::All => true,
-            LinearScope::Named(names) => names.iter().any(|name| {
-                name.eq_ignore_ascii_case(hash)
-                    || container.windows(name.len()).any(|w| w == name.as_bytes())
-            }),
+            LinearScope::Named(names) => {
+                if names.iter().any(|name| name.eq_ignore_ascii_case(hash)) {
+                    return true;
+                }
+                let container = container();
+                let container = container.as_ref();
+                names.iter().any(|name| container.windows(name.len()).any(|w| w == name.as_bytes()))
+            }
         }
     }
 }
@@ -184,7 +188,7 @@ fn static_filter(shader: &Shader, filter: u32) -> u32 {
         }
         scope
     });
-    if scope.takes(&shader.hash, &shader.container) { linear_filter(filter) } else { filter }
+    if scope.takes(&shader.hash, || shader.container()) { linear_filter(filter) } else { filter }
 }
 
 fn integer_format(f: DXGI_FORMAT) -> bool {
@@ -808,14 +812,13 @@ impl HostPipeline {
                 return None;
             }
         };
+        // Each stage's DXIL, held until the pipeline is made (`super::Shader::dxil`: it may have been let go).
+        let held: Vec<Option<std::sync::Arc<[u8]>>> = stages.iter().map(|(s, _)| s.dxil()).collect();
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            held.get(i).and_then(|d| d.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |d| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: d.as_ptr().cast(),
+                BytecodeLength: d.len(),
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -837,7 +840,7 @@ impl HostPipeline {
                 Err(e) => {
                     {
                     let names: Vec<_> =
-                        stages.iter().filter_map(|(s, _)| crate::pipeline::program_name(&s.container)).collect();
+                        stages.iter().filter_map(|(s, _)| crate::pipeline::program_name(&s.container())).collect();
                     tracing::warn!(error = %e, ?shaders, ?names, "host pipeline refused");
                 }
                     host.log_messages();
@@ -922,9 +925,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match vexport_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = held.get(1).and_then(|d| d.as_deref());
+            let vs = held.first().and_then(|d| d.as_deref())?;
+            match vexport_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -1005,7 +1008,7 @@ impl HostPipeline {
             Err(e) => {
                 {
                     let names: Vec<_> =
-                        stages.iter().filter_map(|(s, _)| crate::pipeline::program_name(&s.container)).collect();
+                        stages.iter().filter_map(|(s, _)| crate::pipeline::program_name(&s.container())).collect();
                     tracing::warn!(error = %e, ?shaders, ?names, "host pipeline refused");
                 }
                 host.log_messages();
@@ -1370,20 +1373,20 @@ mod tests {
         );
 
         for container in [&composite[..], &fog[..], &fog_composite[..]] {
-            assert!(!LinearScope::None.takes(hash, container));
-            assert!(LinearScope::All.takes("0000000000000000", container));
+            assert!(!LinearScope::None.takes(hash, || container));
+            assert!(LinearScope::All.takes("0000000000000000", || container));
         }
         let by_name = LinearScope::parse("PS_Composite");
-        assert!(by_name.takes("0000000000000000", composite));
+        assert!(by_name.takes("0000000000000000", || composite));
         // The fog's programs keep their point taps: neither the apply pass nor
         // one whose name only ends alike.
-        assert!(!by_name.takes("0000000000000000", fog));
-        assert!(!by_name.takes("0000000000000000", fog_composite));
+        assert!(!by_name.takes("0000000000000000", || fog));
+        assert!(!by_name.takes("0000000000000000", || fog_composite));
         // By hash, whatever the container says, in either case of the digits.
-        assert!(named.takes(hash, fog));
-        assert!(!LinearScope::parse("6318f669e4f17d66").takes(hash, fog));
+        assert!(named.takes(hash, || fog));
+        assert!(!LinearScope::parse("6318f669e4f17d66").takes(hash, || fog));
         // A name longer than the container is not found (no panic).
-        assert!(!LinearScope::parse("PS_Composite").takes("0", b"PS_"));
+        assert!(!LinearScope::parse("PS_Composite").takes("0", || b"PS_"));
     }
 
     #[test]

@@ -35,7 +35,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Placed, STATS, place_in_pool, pool_run, still_shows};
+use super::{Placed, STATS, not_run_kind, place_in_pool, pool_run, still_shows};
 
 /// `VEXPORT_TITLE_ONE_COPY` as a level: 0 off, 1 on (windows and title buffers that do not get a side in the
 /// card's memory), 2 also the big title buffers with a card side. Read once; [`one_copy_for`] asks the policy row
@@ -79,6 +79,47 @@ fn turned_down(which: usize, len: u64) -> Option<Placed> {
     None
 }
 
+/// Since the start, of those turned down as not one run of a committed section ([`super::not_run_kind`]): count and
+/// bytes where no view holds the first byte, where views hold a part only, where views of more than one place hold
+/// it, and where it is one run of a section not made committed.
+static WHY_NOT_RUN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Since the start ([`one_copy_trimmed`]): windows cut to the run their ask lies in and placed so, their bytes, and
+/// the bytes of the whole windows they stand in for; cuts tried that were turned down after all.
+static TRIMMED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether a window that is not one run is cut to the run its ask lies in (`VEXPORT_TITLE_ONE_COPY_TRIM=1`, off
+/// unless set; only with `VEXPORT_TITLE_ONE_COPY` on).
+///
+/// Windows are cut on a grid of 4 MiB (`crate::shadow`'s `WINDOW`), and the title shows its physical pages in views
+/// of 64 KiB and up placed where it likes: in play-1204-160912 (Series X, an RTX 5070 Ti, a 32 GB PC) 4,306 windows
+/// (5,553 MB) were turned down as not one run of a committed section, against 1,413 (2,180 MB) placed. An ask with a
+/// length (a descriptor's view) reads only its own bytes; when those are one run, a window of the run within the
+/// grid's window holds the ask and is read where it lies. Every ask in the same run and grid window gets the same
+/// cut, so it is made once (`crate::shadow`'s `loose`).
+pub(crate) fn trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| level() > 0 && std::env::var_os("VEXPORT_TITLE_ONE_COPY_TRIM").is_some_and(|v| v == "1"))
+}
+
+/// A window cut to `[start, start + len)` ([`super::run_within`]) in place of the whole window of `whole` bytes,
+/// read where it lies, under the rules of [`one_copy_for`] but counted apart: `None` leaves the caller to the whole
+/// window, as before.
+pub(crate) fn one_copy_trimmed(start: u64, len: u64, whole: u64) -> Option<Placed> {
+    let placed = one_copy(start, len, true, false, false);
+    match &placed {
+        Some(_) => {
+            TRIMMED[0].fetch_add(1, Ordering::Relaxed);
+            TRIMMED[1].fetch_add(len, Ordering::Relaxed);
+            TRIMMED[2].fetch_add(whole, Ordering::Relaxed);
+        }
+        None => {
+            TRIMMED[3].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    placed
+}
+
 /// Why title memory is not served in place, by what [`one_copy_for`] knows: `None` if it may be.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum NotOne {
@@ -109,18 +150,29 @@ pub(crate) fn rules(class: Option<crate::memclass::Class>, big: bool, level: u8,
 /// the strategy is on and the memory fits the rules above; `None` leaves the caller to make a copy, as before.
 /// `big`: a title buffer that would get a side in the card's memory.
 pub(crate) fn one_copy_for(start: u64, len: u64, window: bool, big: bool) -> Option<Placed> {
+    one_copy(start, len, window, big, true)
+}
+
+/// [`one_copy_for`], with what is turned down counted (`count`) or not (a cut window, [`one_copy_trimmed`]).
+fn one_copy(start: u64, len: u64, window: bool, big: bool, count: bool) -> Option<Placed> {
     if level() == 0 || !crate::policy::on(crate::policy::Strategy::TitleOneCopy) {
         return None;
     }
+    let down = |which: usize| if count { turned_down(which, len) } else { None };
     let no_back = crate::policy::on(crate::policy::Strategy::GpuReadOnlyNoBack);
     match rules(crate::memclass::class_of(start, len), big, level(), no_back) {
-        Some(NotOne::Class) => return turned_down(at::CLASS, len),
-        Some(NotOne::Back) => return turned_down(at::BACK, len),
-        Some(NotOne::Big) => return turned_down(at::BIG, len),
+        Some(NotOne::Class) => return down(at::CLASS),
+        Some(NotOne::Back) => return down(at::BACK),
+        Some(NotOne::Big) => return down(at::BIG),
         None => {}
     }
     let Some(run) = pool_run(start as usize, len as usize, || true) else {
-        return turned_down(at::NOT_RUN, len);
+        if count {
+            let why = not_run_kind(start as usize, len as usize);
+            WHY_NOT_RUN[2 * why].fetch_add(1, Ordering::Relaxed);
+            WHY_NOT_RUN[2 * why + 1].fetch_add(len, Ordering::Relaxed);
+        }
+        return down(at::NOT_RUN);
     };
     let host = crate::host::host()?;
     match place_in_pool(&host.device, run.0, run.1, start, len) {
@@ -147,7 +199,7 @@ pub(crate) fn one_copy_for(start: u64, len: u64, window: bool, big: bool) -> Opt
             {
                 tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "VEXPORT_TITLE_ONE_COPY: not opened in place, a copy instead");
             }
-            turned_down(at::HOST, len)
+            down(at::HOST)
         }
     }
 }
@@ -169,7 +221,10 @@ pub(crate) fn line() -> String {
         "one copy (VEXPORT_TITLE_ONE_COPY): {} MB of title memory served in place now, {} MB in {} host copies of title memory \
          alive (copied); placed by it since the start: {} windows {} MB, {} title buffers {} MB; turned down: {} not wholly GPU read-only \
          {} MB, {} not one run of a committed section {} MB, {} big card buffers {} MB (VEXPORT_TITLE_ONE_COPY=2 takes them), {} with \
-         VEXPORT_GPU_READ_ONLY_NO_BACK off {} MB, {} refused by the host {} MB; {} dropped at once (remapped meanwhile)",
+         VEXPORT_GPU_READ_ONLY_NO_BACK off {} MB, {} refused by the host {} MB; {} dropped at once (remapped meanwhile); \
+         of those not one run: {} {} MB in no view, {} {} MB with holes, {} {} MB of views of more than one place, {} {} MB \
+         a run of a section not committed; cut to the run of their ask (VEXPORT_TITLE_ONE_COPY_TRIM {}): {} windows \
+         {} MB placed in place of {} MB of whole windows, {} cuts turned down",
         mb(in_place),
         mb(copies[1]),
         copies[0],
@@ -188,6 +243,19 @@ pub(crate) fn line() -> String {
         s[at::HOST],
         mb(s[at::HOST_BYTES]),
         s[at::DROPPED],
+        WHY_NOT_RUN[0].load(Ordering::Relaxed),
+        mb(WHY_NOT_RUN[1].load(Ordering::Relaxed)),
+        WHY_NOT_RUN[2].load(Ordering::Relaxed),
+        mb(WHY_NOT_RUN[3].load(Ordering::Relaxed)),
+        WHY_NOT_RUN[4].load(Ordering::Relaxed),
+        mb(WHY_NOT_RUN[5].load(Ordering::Relaxed)),
+        WHY_NOT_RUN[6].load(Ordering::Relaxed),
+        mb(WHY_NOT_RUN[7].load(Ordering::Relaxed)),
+        if trim() { "on" } else { "off" },
+        TRIMMED[0].load(Ordering::Relaxed),
+        mb(TRIMMED[1].load(Ordering::Relaxed)),
+        mb(TRIMMED[2].load(Ordering::Relaxed)),
+        TRIMMED[3].load(Ordering::Relaxed),
     )
 }
 

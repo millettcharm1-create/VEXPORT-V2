@@ -569,8 +569,18 @@ Ideas not built yet, from the measurements and the sources above:
   - xcl's other memory finding, to check here: its driver showed the card's own heaps (64 MB pool heaps) as private
     write-combined process memory (`HANDOFF.md`, the 28.7 GB entry). The map walk here finds 14.6 GB write-combined
     private (643 of 32 MB, 49 of 64 MB) while the card reports ~13.3 GB of its own memory in use, so "private bytes"
-    may count card memory and overstate the PC's RAM by that much. Not checked yet: `QueryWorkingSetEx` on those
-    ranges (whether their pages are the PC's) would tell.
+    may count card memory and overstate the PC's RAM by that much. Checked (2026-12-03, RTX 5070 Ti, driver 621.24,
+    vexport-gpu `wcwhere.rs` test `write_combined_memory_on_the_card_and_in_the_pc`): it does. A buffer the driver
+    puts in the card (UPLOAD and CUSTOM L0 write-combine for the first ~1.75 GB, GPU_UPLOAD always) is mapped into the
+    process as private, read-write write-combined memory (type `MEM_PRIVATE`, protection 0x404), its pages are valid
+    in the working set for `QueryWorkingSetEx`, and it adds its whole size to private bytes (256 MB on the card: +256
+    MB private) — exactly as one in the PC's memory does. So private bytes and the map's "in memory" count both.
+    What tells them apart is the CPU's read: 67-75 µs for 4 KiB from the card, 10-13 µs from the PC's
+    write-combined memory. The memory map (diagnostics builds) now reads one resident page of each write-combined
+    allocation and says how many MB are the card's and how many the PC's (`copystat.rs`
+    `log_write_combined_where`), and the driver estimate line gives the PC's part without the card's. Which the
+    game's 294 allocations of 32 MB and 44 of 64 MB are needs a run: if they are the card's, the PC's RAM goes
+    elsewhere and the free-memory figure (GlobalMemoryStatusEx, which counts only RAM) is the one to follow.
   - `VEXPORT_PIPELINES_AHEAD_CAP` (`pipeline/ahead.rs` `begin`): at most `VEXPORT_PIPELINES_AHEAD_MOST` (1500) of
     the early list made ahead, in the book's order (the order the title first created them). The book does not
     say which area a pipeline is drawn in, so "the current area's only" cannot be picked from it yet.
@@ -587,6 +597,232 @@ Ideas not built yet, from the measurements and the sources above:
   - To measure: one run each with the switch on and off (A/B by turns cannot switch what is decided at the start),
     comparing the estimate line, private bytes and free memory at the same minute, and the frame times; with the
     list cap, also lists made per second (`host lists: N made by the host`).
+
+## Physical pages committed on first use (ported from XCL, 2026-12-03)
+
+`VEXPORT_LAZY_PAGES=1` (off by default; never under Wine, where sections are committed whole). Today mapping physical
+pages commits them (`show` → `Section::commit_shown`), so every page the title maps is charged to the commit limit
+whether or not the CPU ever touches it. The title maps pages for its render targets and depth buffers too, which the
+PC keeps in video memory; another port of the same console family, XCL (`crates/xcl/src/hle/kernelx/lazy.rs`,
+GPL-3.0-or-later), measured 5.4 GB of such pages in a retail game and commits them on first use instead. That is
+ported here (vexport-hle `modules/xmem/lazy.rs`), adapted to sections a page can be shown through at several addresses:
+
+- At mapping, a page whose section page is not committed yet is left reserved and noted (address → section page).
+- A vectored handler (first in the chain) commits it on the first access from any thread, through the faulting view,
+  which commits the section page for every view; sets the section's committed bit; and tells the GPU side the page
+  was written at every address that shows it (`title_memory_written`, from a thread of its own, since the handler may
+  run on a thread holding the GPU side's locks). Two threads touching the page together: the second finds it
+  committed and goes on (XCL's rule).
+- Unmapping forgets the view's pages (`Shown::forget`). `XMemVirtualQuery` reports a lazy page as committed.
+- Kernel calls fail on such pages instead of faulting: the title's `ReadFile` (files.rs) and DirectStorage's reads
+  (dstorage.rs `read_at`, every way a file is read; the first run, play-1203-104323, failed a synchronous read with error 998 before this covered it) commit their destination first (`lazy_ensure`); DirectStorage writes through a
+  section's own view commit what they write already (`Section::window`).
+- Guards cannot protect a page that is not committed, so its block stays unguarded; it cannot be written without
+  faulting into the handler, which reports the write. Readers that do not fault (`ReadProcessMemory`, working-set
+  queries in texture.rs `readable`) find the page not there, as for memory with nothing in it.
+
+Tested (vexport-hle, no game): a lazy page is reserved until used, reads zeros, commits on first touch and then shows
+at a second view with its bytes; untouched pages stay lazy; `XMemVirtualQuery` says committed; unmapping forgets;
+`lazy_ensure` commits without a fault; eight threads first-touching 32 pages together all go on with every write kept.
+Measured in play-1203-104510 (2.5 min): no read failures, but no visible gain in commit headroom at equal private
+bytes; this run's commit was never short (0 of 5,204 checks critical) and its limit was physical memory. The first log
+line counted mappings (160,750 left lazy), not pages: one physical page is mapped at many addresses. The log now says
+every 30 s the distinct pages never committed, in MB (`never_committed_mb`), which is the commit saved and whether a kernel call other than the two covered writes into such pages. To measure:
+one run each way, comparing commit charge and private bytes at the same minute.
+
+## The title's own GPU addresses, and the write watch asked in parts (2026-12-03)
+
+Two steps of `XBOX_UNIFIED_MEMORY_RESEARCH.md` Part 4.
+
+**4.3, the write watch's answer array** (watch.rs `kernel_written`, `answer_most`). `GetWriteWatch` was offered an
+entry for every 4 KiB page of the range it was asked about; the kernel's work grows with the array offered (research:
+a 1 GiB range with 40,000 pages written, 2.2 ms against 1.25 ms asked 8,192 entries at a time; a 64 KiB query 18.7 µs
+offered 262,144 entries against 0.28 µs offered 64). Now at most `VEXPORT_WATCH_ANSWER_MOST` entries (8,192) a call,
+asked again from the page after the last one reported while an answer comes back full. The answer is the same: tested
+(`the_write_watch_asked_in_parts_finds_and_resets_every_page`, 1 to 100,000 entries a call against one call, every
+written part found once, in order, and reset). On by default because it changes the cost, not the answer; `=0`
+offers the whole range in one call, as before. Not measured in the game yet: compare the kernel line of a diagnostics
+run with `=0`.
+
+**4.1, the base: the title's GPU address ranges claimed** (`VEXPORT_GPU_VA_CLAIM=1`, off; vexport-gpu `gpuva.rs`).
+D3D12 places a buffer at a chosen GPU address with `ID3D12DeviceTools::SetNextAllocationAddress` (research 1.2, Agility
+SDK 1.618 and later; not in the `windows` crate, bound by hand). With the switch on:
+
+- right after the host device is made, one reserved buffer is made at each title range, 32-bit memory in
+  [512 MiB, 4 GiB) and the rest in [64 GiB, 64 GiB + `VEXPORT_GPU_VA_CLAIM_GB`) (64 by default). The driver then keeps
+  its own allocations out of them (research 1.14), and they take no memory until tiles are mapped;
+- xmem hands out title addresses only inside those ranges (`address_range`), so every page the title maps can have a
+  GPU address the same as its CPU address, as on the console;
+- addresses the research saw remove the device or hang the GPU instead of failing are refused before they are asked
+  (`refused`: not 64 KiB aligned, [0, 128 MiB), [4 GiB, 12 GiB), 2^44 and up, reserved buffers past 2^40), and the
+  last address asked is logged with a removed device;
+- `map` maps 64 KiB tiles of a heap at title addresses of a claim, one tile at several addresses as one physical
+  page mapped twice.
+
+Nothing maps into the claim yet, so it changes no copy and no address the GPU uses: it is the ground the next steps
+stand on (the card sides of title buffer copies made as tiles of the claim at their title address, checked against
+the translation; then root views and descriptors without lookups; then one raw view per 4 GiB of claim in place of
+the shaders' page directory). Where the D3D12 runtime cannot place at chosen addresses (`RecreateAtTier` 0: Windows'
+own runtime, and the Agility SDK 1.614 `scripts/get-d3d12.ps1` fetches), a warning says so and nothing is claimed.
+
+Tested: the address rules and ranges (unit tests); on the card, RTX 5070 Ti, driver 621.24, Agility SDK 1.621 loaded
+through a device factory (`VEXPORT_TEST_AGILITY=<folder> VEXPORT_TEST_AGILITY_VERSION=621 cargo test -p vexport-gpu
+--lib gpuva -- --ignored`): both claims at their addresses, 64 later driver-placed buffers all outside them, and one
+UPLOAD-heap tile mapped at two title addresses of the claim read back through the claim with the CPU's bytes. With
+Windows' own D3D12 the test skips. vexport-hle's xmem tests pass with the switch on and off. Not run in the game.
+
+Where a driving frame's time went (play-1203-132143, world medians 19.5 fps, 11-13 fps while driving with 140-340 MB
+of the PC's memory free and ~16,000 page faults a frame): on the submitting thread 15.7 ms of refreshes (29 flushes,
+9,032 refreshes of which 7,675 copy nothing), 8.4 ms waiting for the submission lock (held 4.1 ms by synchronous
+submissions waiting for flights to land), 7.3 ms for copies in the card's memory, 4.3 ms waiting for flights and
+3.7 ms asking the write watch; on the helpers, 1,350 refreshes a frame took 136 MB, 21.5 ms of their time taking the
+bytes (much of it written into card memory through the BAR, `VEXPORT_GPU_READ_ONLY_IN_BAR`,
+`VEXPORT_GPU_READ_ONLY_WINDOWS_BAR`, both on in that run and not measured) and 7.3 ms in `VirtualProtect` (1,330
+calls, 1,955 blocks). `VEXPORT_REGUARD_RUNS`, which joins re-guarding into runs, showed no gain in three runs by turns
+(policy.rs). Next by turns: `VEXPORT_SETTLE_UNLOCKED` (the lock wait) and `VEXPORT_GPU_READ_ONLY_WINDOWS_BAR` (the bus).
+
+## Pages held as write-watched memory, the census's upload memory on the card, and card sides at title addresses (2026-12-03)
+
+The rest of `XBOX_UNIFIED_MEMORY_RESEARCH.md` Part 4 that can be built without the game, each behind a switch that is
+off. Normal runs are as before.
+
+**4.3, physical pages held as write-watched memory** (`VEXPORT_PAGES_WATCHED=1`; vexport-hle `xmem/watched.rs`). A
+mapped physical page is a view of a section, which Windows' write watch cannot report on, so what the title writes
+there is found with guards (a fault and `VirtualProtect` per block). With the switch, a run of pages the title maps
+with `XMemMapPhysicalPages` that no other address shows is *held*: the placeholder is replaced with write-watched
+private memory (`VirtualAlloc2`, `MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH`), the section's bytes are copied in, and
+the section's copy is reset (its RAM freed; its commit stays, so at most `VEXPORT_PAGES_WATCHED_MB`, 2048, are held at
+once). The run becomes a view of its section again, bytes copied back, when the title unmaps or maps over it, when
+one of its pages is mapped at another address (`show`, scatter, aliases), and before DirectStorage or a page window
+writes its pages in the section (`write_physical`, `page_window`; pages being written that way are not taken
+meanwhile). A move while the title may use the run makes it read-only, then a placeholder, then the view; a thread
+that faults in it meanwhile waits in a vectored handler first in the chain and goes on. The GPU side is told a
+remapping, so it copies the range again. Not with `VEXPORT_LAZY_PAGES`, `VEXPORT_TITLE_ONE_COPY`,
+`VEXPORT_SECTION_WINDOW=0` or Wine.
+
+Tested without the game: four xmem tests (held pages are write-watched and keep their bytes through unmapping and
+mapping again; a held page shown at a second address is one page at both; a DirectStorage write moves a held page
+back and keeps the title's bytes, and a live page window keeps it from being taken; a thread writing a held page
+without pause loses no write while it moves). All 228 vexport-hle tests pass with `VEXPORT_PAGES_WATCHED=1` set for
+the whole suite and without it.
+
+Run in the game once (play-1203-162132, Series S, 20 fps cap): a regression, off again. Loading held 20 fps; in
+the city frames fell to 1-4 a second (837 ms a frame at the end). 8,192 runs were taken (2.5 GB), 2,051 given back
+and 4,486 moved back while mapped: the title maps the same pages again at other addresses constantly, and each move
+is told to the GPU side as a remapping, which copies the range again whole: 14,230 refreshes and 12 GB a frame,
+928,000 page faults a frame. A held run also gives the GPU side no view (`title_memory_view` is not called for it),
+so its write watch is not asked for it either (3.5 GB "checked" a frame). Before this can help, the GPU side must
+ask the write watch for held runs, and runs that move should not be taken again (or not be taken at all where the
+title shows pages twice).
+
+Redesigned the same day (`watched.rs` `note_mapped`, `promote_due`, `promote`): runs are no longer taken when
+mapped. A thread of ours promotes a run only after it has stayed mapped at one address for
+`VEXPORT_PAGES_WATCHED_AFTER_MS` (5000), oldest first and at most `VEXPORT_PAGES_WATCHED_TICK_MB` (32) a pass of
+half a second, taking the mapping lock for each, so the title's own mapping calls wait at most one run's copy. A page
+that went back to its section while mapped is never taken again, so a page is copied to the card again for a move
+at most once. Unmapped runs held are freed as before. A held run is private memory the GPU side's unmapping already
+forgot as a view, so its write watch is asked from the promotion on. Tested: the six held-page tests (a view until
+it has stayed; promoted with its bytes and watched; a bounced page not promoted again; a write into it; writes going
+on during a promotion and during a move back), and the whole vexport-hle suite with `VEXPORT_PAGES_WATCHED=1
+VEXPORT_PAGES_WATCHED_AFTER_MS=0`, the thread promoting while every other test maps and unmaps, and without it.
+
+Its first game run (play-1203-163855) promoted one 16 MB run 5 s in, during loading, and the title crashed 85 s
+later on a null pointer read from its own data. The likely cause, now ruled out: the title's file reads go straight
+into title memory, and a read that goes on after `ReadFile` returns (`ERROR_IO_PENDING`) lands in the pages the
+kernel locked at its start. Had a run been promoted under such a read, the bytes would land in the section's copy
+the promotion gives back, and the title's copy would keep the old bytes. Now `ReadFile`, `fread` and DirectStorage's
+reads into memory announce their destination first (`xmem::kernel_target`): those pages are never promoted, a held
+run there goes back to its section before the read is made, and a promotion holds the set for its whole length, so
+an announced read either comes before it starts or waits for it to end (`kernel_targets_are_never_held`). Whether
+this was the crash's cause is not proven: one crash, in one run.
+
+The next run (play-1203-164421) crashed the same way with the read rule in place (one 16 MB run promoted at 5 s, a
+null pointer in the title's heap at 0xab5...). Two more holes, both closed:
+
+- **What the GPU side is told.** A promotion is told as a new mapping (`title_memory_unmapping`, then
+  `title_memory_remapped`), so the GPU side sends the whole range again from the title's bytes. For memory shaders
+  write and that is not copied back (write-combined and shared memory under `VEXPORT_WC_NO_BACK`), that undoes what
+  they wrote on the card. Now only runs all of whose memory is CPU-only or GPU read-only by the console's class are
+  promoted (`vexport_gpu::title_memory_gpu_never_writes`), where the title's bytes are all there is. The write watch
+  is also reset after the copy in, so the GPU side's first asking finds the title's writes only.
+- **The title's own `VirtualFree`.** It splits placeholders (`MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER`) and frees
+  memory through the runtime (`title_virtual_free`). On a view such a call fails and changes nothing; on a held run,
+  private memory, it succeeds and throws the bytes away (shown by `the_titles_virtual_free_never_throws_held_bytes_away`,
+  which fails without the fix). Now held runs the call touches go back to their section first.
+
+The first 32 promotions are logged with their address, to tell a crash in one from one elsewhere.
+
+The next run (play-1203-165247) did not crash, but fell from 20 to 1.2 fps once runs were promoted. Five runs (10, 1,
+2, 16 and 9 MB) lay inside the title's 174 MB heap at 0x6780000, which the GPU side copies as one buffer. That
+range became part views, part private runs: the guards refuse it (not all views) and so does the kernel's write watch
+(not one allocation). The copy was marked not watched and copied whole 10 times a frame, 1.85 GB a frame. Two fixes:
+
+- A run is not promoted where a title buffer the GPU side knows overlaps it and reaches past it
+  (`vexport_gpu::title_memory_buffer_straddles`); its pages are bounced and not asked about again.
+- A copy whose range the GPU side cannot watch asks xmem whether held runs are in it
+  (`vexport_gpu::title_memory_held_hook`). If they are, xmem's thread moves them back to being views within 50 ms
+  and bounces them, and the copy is not marked not watched for good: it is asked again next time.
+
+Bounced pages are now forgotten when their section is dropped, since a later section can get its address.
+
+Play-1203-173959 ran without a crash and without whole copies (16 to 20 fps under `VEXPORT_FPS_CAP=20`), but both
+rules turned most runs away: the title's large heaps are GPU-side buffers, and most mapped pages are memory shaders
+write. (Its one "held" line was the first run's; that line is said at the 1st and every 4096th, so the total was
+not in the log. Now a status line every 10 s gives what is held and the bytes turned away by why.) Two changes:
+
+- **Ranges asked a part at a time** (`VEXPORT_PAGES_WATCHED_PARTS`, on). A GPU-side range that is part held runs,
+  part views is asked run by run of the kernel's write watch and part by part of the guards
+  (`shadow.rs` `writes_in_parts`, through `vexport_gpu::title_memory_held_runs_hook`). The number that stands is
+  the lowest of the parts': a page noted at a higher one is copied once more, never one too few. The straddle rule
+  holds only with the switch at 0; the give-back stays for a range the parts cannot answer either.
+- **Promotions tell the GPU side the bytes are the same** (`vexport_gpu::title_memory_became_private`), not a
+  new mapping. The guards forget the range without telling it written, and name the blocks they did not know
+  unwritten (not guarded, or not clean). xmem writes those blocks' pages again as they are, after resetting the
+  write watch and with the title's writes still waiting, so the first kernel asking reports them as a guard asking
+  would have. Nothing else is sent again. With that, memory shaders write may be promoted too:
+  `VEXPORT_PAGES_WATCHED_GPU_WRITTEN=1` (off by default; never with `VEXPORT_INPLACE`, which opens pages by their
+  section). A run moved back is still told as a new mapping and sent again whole; move-backs are rare, and the run
+  is never taken again.
+
+Tests: `a_range_that_became_private_names_only_the_blocks_not_known_unwritten` (vexport-gpu); the xmem suite with
+the switches on and off.
+
+**The crash's cause, found (play-1203-175146).** With both changes 2.1 GB was promoted in a minute (297 runs), and
+then three title threads read null pointers at once. New private memory reads as zeros. Between `VirtualAlloc2` and
+the end of the copy of the bytes into it, any title thread reading the run read zeros, and took them for pointers:
+no fault, so [`handler`] never held it. It is the likely cause of the two crashes before as well, which promoted
+rarely read memory and so met it rarely. Now the run is made `PAGE_NOACCESS` (a read faults and waits for the
+move), and the process's other threads are suspended while our thread makes it writable and copies the bytes in
+(`Paused`: everything asked and allocated before the first is suspended, nothing taken after). Test:
+`reads_during_a_promotion_never_see_zeros`, a read from another thread in that moment (it reads 0 without the
+fix, the written value with it).
+
+**Copied whole for good again (play-1203-175824).** No crash, 2.5 GB promoted, 20 fps for a minute, then 1.4: the
+title's 174 MB heap copied whole 7 times a frame. The parts were never asked (`gpu_asked_in_parts=0`). A GPU-side
+asking that meets a run in the middle of its promotion or move back fails: the run is neither a view nor held yet,
+or no longer. The give-back hook then found no held run and said so, and the copy was marked not watched for the
+rest of the session. Now the hook answers "ask again" for a range a move is going on in
+(`an_asking_in_the_middle_of_a_move_is_asked_again`). While xmem's hooks are set, one refresh in 64 of a range
+marked not watched asks again, so a range that can be watched is watched again whatever made it fail. The status
+line counts both: `gpu_asked_while_moving` and `gpu_gave_up_mb`.
+
+**4.5, upload memory on the card in the census** (vexport-gpu `census.rs`, diagnostics builds). A buffer classed
+as the PC's kind (UPLOAD, or CUSTOM L0 write-combine) of 64 KiB or more is mapped once when made, its middle page
+read at its speed (`wcwhere.rs`) when `VEXPORT_CENSUS_WHERE=1` (off: the read takes 70 to 180 µs on the thread that makes the buffer), and counted as "the PC's kind that the driver put in the card" when it reads at the
+card's speed through the BAR. NVIDIA puts the first ~1.75 GB of such memory in the card.
+
+**4.1, card sides at the title's own GPU addresses** (`VEXPORT_GPU_VA_SAME=1`; `gpuva.rs` `at_title`, shadow.rs
+`window_room_for`). The first piece that uses a chosen address: the card side of a window of title memory (the buffer
+shaders read, `VEXPORT_WINDOWS_CARD_MB`) is made at the window's own title address, so `Shadow::gpu(address)` gives
+the title address back. Title memory is kept in the claim's ranges as with `VEXPORT_GPU_VA_CLAIM`, but nothing is
+reserved there (a buffer cannot be made over a reservation; with both switches, this one wins). An address is not
+asked for when it is not 64 KiB aligned, lies in a band `refused` keeps out, or overlaps a card side made earlier that
+something still holds (one only the bookkeeping holds is let go first). Where the address cannot be had, the buffer
+is made where the driver puts it, as before. The address translation itself is unchanged: this makes it the identity
+where it can, the ground for binding without lookups. Tested on the card as above
+(`card_sides_at_title_addresses_on_the_card`: a buffer at a title address in each range, an overlap and a refused
+band not asked, the address had again once let go, the device not removed). Not run in the game; a driver
+allocation already at a title address is not known before asking, which is why it is off.
 
 ## The audit of 2026-12-01 (issue #1 of this repository)
 
@@ -723,6 +959,22 @@ Switches the audit found documented only in code comments:
 | `VEXPORT_CARD_FIRST_MARGIN_MB` | with `VEXPORT_CARD_FIRST`, MB of the card's budget left free under that line | 512 |
 | `VEXPORT_DROP_REBUILDABLE_FREE_MB` | with `VEXPORT_DROP_REBUILDABLE`: under this much free physical memory, copies title memory makes again go oldest first | 2048 |
 | `VEXPORT_DROP_REBUILDABLE_MB` | with `VEXPORT_DROP_REBUILDABLE`: the most let go in one sweep (0: only the card part) | 1024 |
+| `VEXPORT_ALLOCATOR_RETIRE_CALLS` | a host list whose recording took this many title calls or more gets a fresh allocator once it has run (host.rs `allocator_retire_calls`): NVIDIA pools released allocator memory and reuses it, so this keeps only what is in use at once (simulated: 2,619 MB against 332 MB) | off |
+| `VEXPORT_DSTORAGE_WORKERS` | DirectStorage workers (unset: one a logical processor); each keeps allocator memory of its own | processors |
+| `VEXPORT_HOST_LIST_IDLE_MOST` | how many finished host lists the idle pool keeps (8 to 512; list.rs `idle_most`); each holds the driver's memory for the most it recorded | 512 |
+| `VEXPORT_DSTORAGE_COLLECT` | idle DirectStorage workers give their freed buffers back (`mi_collect`, at most every 250 ms a worker; dstorage.rs `work`) | off |
+| `VEXPORT_LAZY_PAGES` | physical pages committed on the first access instead of when mapped (vexport-hle `xmem/lazy.rs`; ported from XCL) | off |
+| `VEXPORT_WATCH_ANSWER_MOST` | most entries the write watch's answer array offers the kernel a call (watch.rs `answer_most`); 0: the whole range in one call | 8192 |
+| `VEXPORT_GPU_VA_CLAIM` | claims the title's GPU address ranges at device creation and keeps xmem's addresses inside them (vexport-gpu `gpuva.rs`); needs Agility SDK 1.618+ | off |
+| `VEXPORT_GPU_VA_CLAIM_GB` | with `VEXPORT_GPU_VA_CLAIM`: GiB of the wide claim at 64 GiB (1 to 960) | 64 |
+| `VEXPORT_PAGES_WATCHED` | physical pages mapped at one address held as write-watched private memory instead of a section's view (vexport-hle `xmem/watched.rs`) | off |
+| `VEXPORT_PAGES_WATCHED_AFTER_MS` | with `VEXPORT_PAGES_WATCHED`: how long a run stays mapped at one address before it is promoted | 5000 |
+| `VEXPORT_PAGES_WATCHED_GPU_WRITTEN` | off | `1`: runs of memory shaders write are promoted too (with the same-bytes notice) |
+| `VEXPORT_PAGES_WATCHED_PARTS` | on | `0`: no part-at-a-time asking; runs inside larger GPU-side buffers are refused |
+| `VEXPORT_PAGES_WATCHED_TICK_MB` | with `VEXPORT_PAGES_WATCHED`: the most MB promoted in one pass (every 500 ms) | 32 |
+| `VEXPORT_PAGES_WATCHED_MB` | with `VEXPORT_PAGES_WATCHED`: the most MB held at once (each charged twice to commit) | 2048 |
+| `VEXPORT_CENSUS_WHERE` | diagnostics: the census reads a page of each new upload buffer to tell the card's memory from the PC's (`census.rs` `where_probed`) | off |
+| `VEXPORT_GPU_VA_SAME` | card sides of title memory windows made at their title GPU address (`gpuva.rs` `at_title`); keeps xmem's addresses in the claim's ranges, reserves nothing; needs Agility SDK 1.618+ | off |
 
 ## Sources
 

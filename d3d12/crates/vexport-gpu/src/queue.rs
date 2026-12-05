@@ -560,6 +560,141 @@ fn ahead_of_frame(host: &crate::host::Host) {
         let order = (0..lists.len()).collect();
         host.execute_late(lists, order);
     }
+    // The next frame's pass may now look at what was written since this one's, beside the rest of this frame.
+    early_look_begin();
+}
+
+/// Whether the textures' part of the pass ahead of the next frame is recorded early too, by the thread of the early
+/// look, right after it (`VEXPORT_AHEAD_EARLY_TEXTURES=1`; off by default: in play-1204-000257 it made the wait
+/// longer, 13-31 ms a frame in the dense streets against 14, the early recording 8-23 ms and still running at the
+/// present, which then waited for it, and the pass's looks over the queue ran twice a frame; only with
+/// `VEXPORT_AHEAD_SPLIT`, whose textures' list it is). The pass at the present then records what
+/// was due since, and the frame gets both lists, the early one first.
+///
+/// In play-1203-233651 (Series X, the densest streets, 9,000-12,500 draws a frame) the line's thread waited 14 ms a
+/// frame for the pass, its textures' part 11.8 ms (making and staging textures picked by index), its buffers' 8.8.
+/// A slot the title writes after the early recording is due at the present's, so it is no later than before.
+#[cfg(windows)]
+fn early_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::draw::ahead_split() && std::env::var_os("VEXPORT_AHEAD_EARLY_TEXTURES").is_some_and(|v| v == "1");
+        tracing::info!(on, "the textures' part of the pass ahead of each frame recorded early too, after its first submission (VEXPORT_AHEAD_EARLY_TEXTURES)");
+        on
+    })
+}
+
+/// A list of the textures' part recorded early ([`early_textures`]), until the pass at the present takes it. Held
+/// while it is recorded: the pass at the present waits for that, and never records the part at the same time.
+#[cfg(windows)]
+static EARLY_TEXTURES: std::sync::Mutex<Option<EarlyList>> = std::sync::Mutex::new(None);
+
+/// A closed host list, handed from the thread that recorded it to the one that sends it (as `Ahead` hands it on).
+#[cfg(windows)]
+struct EarlyList(crate::list::Detached);
+// SAFETY: as above.
+#[cfg(windows)]
+unsafe impl Send for EarlyList {}
+
+/// Since the last line: early recordings of the textures' part, those with something in them, microseconds.
+#[cfg(windows)]
+static EARLY_TEXTURE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`early_textures`]: the part recorded now, unless one recorded early is still not taken. `false` if it panicked
+/// (the part is recorded at the present alone from then on).
+#[cfg(windows)]
+fn record_textures_early() -> bool {
+    let began = std::time::Instant::now();
+    let mut early = lock(&EARLY_TEXTURES);
+    if early.is_some() {
+        return true;
+    }
+    let _recording = crate::timeline::span("ahead of a frame: textures picked by index, early");
+    // Held to a few milliseconds (`VEXPORT_AHEAD_EARLY_TEXTURES_MS`, 4 unless said): unbounded it took 8-23 ms a
+    // frame in the dense streets of play-1204-000257, and the submitting thread stood behind it for the submission
+    // lock (synchronous submissions 8 ms a frame) and the heaps' records (72-83 ms in the slow frames), and the pass
+    // at the present waited for it. What it leaves is due at the present's.
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VEXPORT_AHEAD_EARLY_TEXTURES_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4).clamp(1, 250)
+    });
+    match std::panic::catch_unwind(|| {
+        crate::draw::with_texture_budget(ms, 64 << 20, || crate::list::ahead_of_frame_part(crate::draw::AheadPart::Textures))
+    }) {
+        Ok(list) => {
+            EARLY_TEXTURE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            EARLY_TEXTURE_STATS[1].fetch_add(u64::from(list.is_some()), Ordering::Relaxed);
+            EARLY_TEXTURE_STATS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            *early = list.map(EarlyList);
+            true
+        }
+        Err(_) => {
+            tracing::error!("the early recording of the textures' part panicked; it is recorded at the present alone from now on");
+            false
+        }
+    }
+}
+
+/// The list of the textures' part recorded early, if any: waits while one is being recorded.
+#[cfg(windows)]
+fn take_early_textures() -> Option<crate::list::Detached> {
+    if !early_textures() {
+        return None;
+    }
+    lock(&EARLY_TEXTURES).take().map(|l| l.0)
+}
+
+/// For the frame line: the early recordings of the textures' part.
+#[cfg(windows)]
+pub(crate) fn early_textures_line(frames: f64) -> Option<String> {
+    if !early_textures() {
+        return None;
+    }
+    let n: Vec<u64> = EARLY_TEXTURE_STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    Some(format!(
+        "the textures' part of the pass ahead recorded early (VEXPORT_AHEAD_EARLY_TEXTURES) per frame: {:.2} recorded, {:.2} with something in them, {:.1} ms",
+        n[0] as f64 / frames,
+        n[1] as f64 / frames,
+        n[2] as f64 / 1000.0 / frames
+    ))
+}
+
+/// Wakes the thread of [`crate::draw::look_ahead_early`] (`VEXPORT_AHEAD_EARLY_LOOK`), begun at the first call.
+#[cfg(windows)]
+fn early_look_begin() {
+    static WAKE: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+    if !crate::draw::ahead_early_look() {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let worker = || {
+            crate::cores::keep_on_fast_cores("vexport-ahead-look");
+            // The line waits for the pass this helps: it does not wait for the line.
+            behind::no_drain_here();
+            loop {
+                {
+                    let mut wake = lock(&WAKE.0);
+                    while !*wake {
+                        wake = WAKE.1.wait(wake).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *wake = false;
+                }
+                if std::panic::catch_unwind(crate::draw::look_ahead_early).is_err() {
+                    tracing::error!("the early look at the heap's buffer views panicked; the pass at the present looks at all as before");
+                    return;
+                }
+                if early_textures() && !record_textures_early() {
+                    return;
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("vexport-ahead-look".into()).stack_size(8 << 20).spawn(worker) {
+            tracing::warn!(error = %e, "no thread for the early look at the heap's buffer views");
+        }
+    });
+    *lock(&WAKE.0) = true;
+    WAKE.1.notify_one();
 }
 
 /// The list ahead of a frame as two lists recorded at once (`crate::draw::ahead_split`): the
@@ -579,17 +714,22 @@ fn record_ahead_split() -> std::thread::Result<Vec<crate::list::Detached>> {
             crate::cores::keep_on_fast_cores("vexport-ahead-textures");
             // As the thread it helps: the line waits for it, so it does not wait for the line.
             behind::no_drain_here();
-            catch_unwind(AssertUnwindSafe(|| Sent(crate::list::ahead_of_frame_part(AheadPart::Textures))))
+            catch_unwind(AssertUnwindSafe(|| {
+                // What was recorded early first, then what was due since (`early_textures`).
+                let early = take_early_textures();
+                (Sent(early), Sent(crate::list::ahead_of_frame_part(AheadPart::Textures)))
+            }))
         });
         let buffers = catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Buffers)));
         let textures = match beside {
-            Ok(thread) => thread.join().and_then(|r| r).map(|sent| sent.0),
+            Ok(thread) => thread.join().and_then(|r| r).map(|(early, now)| (early.0, now.0)),
             // No thread: here, after the buffers.
-            Err(_) => catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Textures))),
+            Err(_) => catch_unwind(AssertUnwindSafe(|| (take_early_textures(), crate::list::ahead_of_frame_part(AheadPart::Textures)))),
         };
         (buffers, textures)
     });
-    let lists: Vec<_> = buffers?.into_iter().chain(textures?).collect();
+    let (early, textures) = textures?;
+    let lists: Vec<_> = buffers?.into_iter().chain(early).chain(textures).collect();
     if !lists.is_empty() {
         crate::draw::AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
         crate::draw::AHEAD_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);

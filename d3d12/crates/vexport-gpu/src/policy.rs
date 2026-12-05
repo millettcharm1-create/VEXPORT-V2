@@ -356,7 +356,7 @@ pub(crate) static TABLE: [Row; 44] = [
         job: Job::Track,
         on_by_default: false,
         what: "a flush's refreshes of copies the guards watch whose ranges are not known by their bits are joined, by their 64 KiB blocks of known view memory, into runs of touching blocks, or with only blocks known by their bits between them (4 MiB at most; a run only one refresh wants is left to it); the first refresh of a run to come asks about all of it once, as a refresh's own asking does (the written blocks made read-only by one change of protection per run of them, one note in the journal, one publishing of the bits), the others wait for it and then take what the journal says with no guard of their own; the order of guarding before copying is kept (host/reguard.rs Runs, watch.rs reguard_candidate, reguard_run; host.rs flush_all, refresh_spans; asked at each flush, so VEXPORT_AB switches it by turns)",
-        measured: "not measured yet",
+        measured: "three runs by turns of 10 s (play-1203-115914, -122543, -132143; world phases of 500+ draws): no gain. Medians on 62.0 / 51.8 / 52.3 ms against off 52.7 / 52.0 / 54.2; p90 on 134.7 / 99.3 / 68.3 against 75.9 / 73.0 / 80.7 (the first two with spikes in on phases). The driving frames of the last run spent 7.3 ms of the helpers' time in VirtualProtect, 1,330 calls for 1,955 blocks, and 2.4 ms waiting for the guards' lock: the blocks a flush re-guards are mostly apart, so runs join few. Left off",
     },
     Row {
         strategy: Strategy::InplacePagePool,
@@ -725,9 +725,10 @@ mod tests {
         );
         let runs = &TABLE[Strategy::ReguardRuns as usize];
         assert_eq!(
-            (runs.switch, runs.on_by_default, runs.class, runs.job, runs.measured),
-            ("VEXPORT_REGUARD_RUNS", false, None, super::Job::Track, "not measured yet")
+            (runs.switch, runs.on_by_default, runs.class, runs.job),
+            ("VEXPORT_REGUARD_RUNS", false, None, super::Job::Track)
         );
+        assert!(runs.measured.starts_with("three runs"));
         let stay = &TABLE[Strategy::GuardStayOpen as usize];
         assert_eq!(
             (stay.switch, stay.on_by_default, stay.class, stay.job, stay.measured),

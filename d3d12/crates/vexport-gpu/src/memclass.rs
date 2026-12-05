@@ -250,6 +250,14 @@ pub(crate) fn freed(at: usize, len: usize) {
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
+/// Whether shaders never write `[at, at + len)`, by the console's class of all of it (CPU-only or GPU read-only):
+/// then the title's bytes are all there is of it, and the copies on the card only follow them. xmem holds pages as
+/// write-watched memory only there (`xmem/watched.rs`): what it tells the GPU side then re-sends the range from the
+/// title's bytes, which would undo what shaders wrote into a copy of memory they write and that is not copied back.
+pub fn title_memory_gpu_never_writes(at: usize, len: usize) -> bool {
+    matches!(class_of(at as u64, len as u64), Some(Class::CpuOnly | Class::GpuReadOnly))
+}
+
 /// The class of all of `[start, start + len)`, if it has one.
 pub(crate) fn class_of(start: u64, len: u64) -> Option<Class> {
     REGIONS.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.whole(start, start + len.max(1))

@@ -185,6 +185,9 @@ fn parse_most(v: Option<&str>) -> u64 {
 /// The first stay, in frames.
 const FIRST: u64 = 2;
 
+/// The frame of the last sweep of the records when they were full, plus one (0: none yet).
+static SWEPT: AtomicU64 = AtomicU64::new(0);
+
 /// The most blocks with a record; past it, those not staying are forgotten (only what it saves is lost).
 const MOST_RECORDS: usize = 1 << 14;
 
@@ -352,6 +355,14 @@ pub(super) fn keeps_open(block: usize) -> bool {
     let f = frames();
     let mut records = records();
     if records.len() >= MOST_RECORDS && !records.contains_key(&block) {
+        // One sweep a frame at most: what may go changes only with the frame. With the records all staying, each new
+        // block swept all 16,384 again under this lock, which the title's write faults take: the submitting thread
+        // and the title's threads stood behind one such sweep after another, and no frame began for 4 s
+        // (play-1203-221842, frame 5555).
+        if SWEPT.load(Relaxed) == now + 1 {
+            return false;
+        }
+        SWEPT.store(now + 1, Relaxed);
         records.retain(|b, r| {
             let keep = match mode {
                 Mode::Streak => r.staying(now),

@@ -500,6 +500,22 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether the sweep runs behind flights in the air instead of settling them first every second and a half
+/// (`VEXPORT_SWEEP_BEHIND=1`, off unless set; only with the present sent ahead, [`late_free_present`]).
+///
+/// The settle waits for everything in the air to run and land, on the submitting thread: with the present sent
+/// ahead it was the one regular wait for the card left (settles took 1.3 ms a frame in play-1204-160912, Series X,
+/// an RTX 5070 Ti). Nothing the sweep lets go needs the card standing, by the code: copies of windows and host
+/// textures go through [`retire`] (after every submission begun by then has run); staging buffers of textures and
+/// windows go only when no list holds them, and a list holds what it recorded until it is reset after its
+/// submission ran; spare scratch chunks, read-back buffers and empty pool blocks are spare only once their list was
+/// reset; translations' DXIL and the pipeline library's pages are no card memory. The one part that wants the card
+/// standing, the diagnostic `upcheck::at_rest`, is left out behind flights.
+fn sweep_behind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VEXPORT_SWEEP_BEHIND").is_some_and(|v| v == "1"))
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -529,6 +545,8 @@ fn sweep() {
         send::trim_spare();
         trim_spare_backs();
     }
+    // Translations' DXIL no pipeline asked for lately (`VEXPORT_SHADER_CODE_LET_GO`).
+    crate::pipeline::let_go_code(crate::residency::pressured());
     let memory = host().and_then(|h| h.video_memory());
     crate::pool::room(memory);
     crate::pipeline::trim_library();
@@ -1172,6 +1190,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
+            crate::gpuva::log_last();
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1278,6 +1297,9 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Vexport: the title's GPU address ranges claimed before the driver allocates anything of the runtime's
+        // (`VEXPORT_GPU_VA_CLAIM`, crate::gpuva).
+        crate::gpuva::claim(&device);
         // Vexport: whether the GPU has memory of its own, before any copy is placed (`crate::placement`).
         crate::placement::note(&device);
         // Vexport: the title's pages go out to disk after other programs' (crate residency).
@@ -2965,9 +2987,65 @@ fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, whi
     true
 }
 
+/// `VEXPORT_ALLOCATOR_RETIRE_CALLS=<n>` (off by default; 64 at least): a host list whose last recording took `n`
+/// title calls or more gets a fresh allocator at its reset, whatever the allocator's age.
+///
+/// Why (measured on an RTX 5070 Ti, driver 621.24, 2026-12-03): NVIDIA's driver carves command allocators out of
+/// 32 MB write-combined blocks, an allocator keeps the most its list ever recorded until it is released, and a
+/// released allocator's memory goes back to a pool in the process that new allocators reuse but that is never
+/// given back. 200 allocators that recorded 50,000 commands each took 42 blocks (1,365 MB); resetting them kept
+/// all of it; releasing them and making 200 more of the same took no new block. So the process holds the most
+/// allocator capacity that was ever alive at once: with ~1,700 host lists each keeping its biggest recording
+/// (8 to 10 GB of such blocks in play-1203-115914), the sum of their maxima. Handing a big recording's allocator
+/// back as soon as its submission has run keeps only what is in use at once, and the pool serves the next big one.
+/// [`allocator_trim`] (30 s) cannot do that: every allocator holds its maximum meanwhile.
+///
+/// What it costs: an allocator made and the list's next recording growing it again from the pool, for each big
+/// recording. Counted on the trim line.
+pub(crate) fn allocator_retire_calls() -> Option<u64> {
+    static N: OnceLock<Option<u64>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VEXPORT_ALLOCATOR_RETIRE_CALLS").ok()?.trim().parse::<u64>().ok()?.max(64);
+        tracing::info!(calls = n, "host lists: a recording of this many title calls or more gets a fresh allocator after it ran (VEXPORT_ALLOCATOR_RETIRE_CALLS)");
+        Some(n)
+    })
+}
+
+/// Allocators taken anew by [`allocator_retire_calls`] since the last trim line.
+static ALLOCATOR_RETIRES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With [`allocator_retire_calls`]: `allocator` is replaced by a new one when the recording that just ran took
+/// `calls` title calls or more, and the old one is retired. Whether it was. To be called only where the allocator's
+/// last commands have run.
+fn allocator_retire_big(allocator: &mut ID3D12CommandAllocator, made: &mut u64, calls: u64) -> bool {
+    let Some(most) = allocator_retire_calls() else {
+        return false;
+    };
+    if calls < most {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    // SAFETY: plain object creation.
+    let fresh: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    let Ok(fresh) = fresh else {
+        return false;
+    };
+    retire(std::mem::replace(allocator, fresh));
+    *made = now_ms();
+    ALLOCATOR_RETIRES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// For the frame-rate line: what [`allocator_trim`] did since the last one,
 /// if anything.
 fn allocator_trim_line() {
+    let retired = ALLOCATOR_RETIRES.swap(0, Ordering::Relaxed);
+    if retired != 0 {
+        tracing::info!(retired, "command allocators of big recordings handed back after they ran, since the last line (VEXPORT_ALLOCATOR_RETIRE_CALLS)");
+    }
     let t: Vec<u64> = ALLOCATOR_TRIMS.iter().map(|t| t.swap(0, Ordering::Relaxed)).collect();
     if t.iter().all(|&n| n == 0) {
         return;
@@ -6435,18 +6513,22 @@ impl Host {
             _ => (work.root.clone(), work.pso.clone()),
         };
         let make_fine = |bytes: u64| {
-            let fine = self.uav_buffer(bytes)?;
-            name(&fine, || "title buffer on the card, hashes of its 4 KiB pages".into());
-            Some(fine)
+            crate::hashslab::take(bytes, |bytes| {
+                let fine = self.uav_buffer(bytes)?;
+                name(&fine, || "title buffer on the card, hashes of its 4 KiB pages".into());
+                Some(fine)
+            })
         };
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
-                name(&before, || "title buffer on the card, hashes of its pieces".into());
-                Some(before)
+                crate::hashslab::take(crate::shadow::card_hash_bytes(size), |bytes| {
+                    let before = self.uav_buffer(bytes)?;
+                    name(&before, || "title buffer on the card, hashes of its pieces".into());
+                    Some(before)
+                })
             }) {
                 if shift == crate::shadow::FINE_SHIFT {
                     shadow.card_make_fine(make_fine);
@@ -6581,7 +6663,7 @@ impl Host {
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before);
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             // From here on its hashes of this grain are kept.
@@ -6729,7 +6811,7 @@ impl Host {
                         };
                         Some(ComparePass {
                             buffer: r.shadow.buffer.GetGPUVirtualAddress(),
-                            hashes: before.GetGPUVirtualAddress(),
+                            hashes: before,
                             size: size as u32,
                             span: r.span,
                             at: r.at,
@@ -8073,6 +8155,10 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if late_free_present() && sweep_behind() {
+            // Behind the flights, without settling them (`VEXPORT_SWEEP_BEHIND`): see [`sweep_behind`].
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
@@ -8271,9 +8357,19 @@ impl Host {
         // list the submission names again has the one prelude for all its
         // runs, recorded anew at each, and what a run found stays in it.
         let mut uploaded: Vec<(usize, Vec<crate::texture::Upload>)> = Vec::new();
+        // Leonida (2026-12-03): what in the lists' steps took long, for the slow frames whose
+        // 100 ms there no other counter named (play-1203-204945, 331 ms at 114 s).
+        #[cfg(feature = "diagnostics")]
+        let mut slow_steps = SlowSteps::new();
         for list in runs {
+            #[cfg(feature = "diagnostics")]
+            slow_steps.lap(None);
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            #[cfg(feature = "diagnostics")]
+            slow_steps.lap(Some("a list's deferred steps"));
             let mut uploads = list.prelude_uploads(&mut batch);
+            #[cfg(feature = "diagnostics")]
+            slow_steps.lap(Some("a list's prelude uploads"));
             let key = std::ptr::from_ref::<HostList>(list) as usize;
             match uploaded.iter_mut().find(|(l, _)| *l == key) {
                 Some((_, all)) => {
@@ -8287,11 +8383,22 @@ impl Host {
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }
+            #[cfg(feature = "diagnostics")]
+            slow_steps.lap(Some("a list's prelude"));
             lists.push(list.list.cast().ok());
         }
+        #[cfg(feature = "diagnostics")]
+        slow_steps.lap(None);
         batch.fill();
+        #[cfg(feature = "diagnostics")]
+        slow_steps.lap(Some("the batch's fills"));
         stage.next("submit: the last refreshes");
         batch.flush();
+        #[cfg(feature = "diagnostics")]
+        {
+            slow_steps.lap(Some("the last refreshes"));
+            slow_steps.said(runs.len());
+        }
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -9060,8 +9167,10 @@ impl HostList {
         self.clear_recording();
         let reset = if let Some((allocator, made)) = &mut *self.allocator.lock().unwrap_or_else(|e| e.into_inner()) {
             // (`VEXPORT_ALLOCATOR_TRIM=1`: an old allocator is taken anew
-            // here, where it holds nothing that runs.)
-            let fresh = allocator_refresh(allocator, made, 0);
+            // here, where it holds nothing that runs. `VEXPORT_ALLOCATOR_RETIRE_CALLS`: so is the allocator of a
+            // big recording, whatever its age.)
+            let calls = self.calls.swap(0, Ordering::Relaxed);
+            let fresh = allocator_refresh(allocator, made, 0) || allocator_retire_big(allocator, made, calls);
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
             unsafe { (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None)) }
@@ -11251,6 +11360,15 @@ fn split_line(frames: f64) {
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
+    if let Some(line) = crate::queue::early_textures_line(frames) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = crate::draw::early_look_line(frames) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = crate::placement::ready_line() {
+        tracing::info!("{line}");
+    }
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
     let w: Vec<f64> = WIDE_FLUSH.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -14535,6 +14653,8 @@ impl Meter {
         crate::memclass::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::timeline::span_totals_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -14551,8 +14671,11 @@ impl Meter {
                      ranges were sent up (VEXPORT_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VEXPORT_WC_NO_BACK); \
                      {ro_declared:.1} MB declared written in memory the console has the GPU read only, {ro_left:.1} MB of it \
-                     left out (VEXPORT_GPU_READ_ONLY_NO_BACK){split}",
-                    if rehash_runs() { "on" } else { "off" }
+                     left out (VEXPORT_GPU_READ_ONLY_NO_BACK); hashes cut from {} slabs, {:.1} MB held                      (VEXPORT_HASH_SLAB: {}){split}",
+                    if rehash_runs() { "on" } else { "off" },
+                    crate::hashslab::census().0,
+                    crate::hashslab::census().1 as f64 / 1048576.0,
+                    if crate::hashslab::on() { "on" } else { "off" }
                 );
             }
         }
@@ -15511,6 +15634,11 @@ fn client_size(hwnd: HWND) -> (u32, u32) {
     }
 }
 
+/// [`title_window`]'s handle as a value, for code outside the crate.
+pub(crate) fn title_window_handle() -> Option<isize> {
+    title_window().map(|h| h.0 as isize)
+}
+
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
 fn title_window() -> Option<HWND> {
@@ -15850,6 +15978,13 @@ impl Host {
     /// execution may read, starting in the common state.
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_at(size, None)
+    }
+
+    /// [`Host::uav_buffer`], at GPU address `at` if it is given and can be had (`crate::gpuva::at_title`,
+    /// `VEXPORT_GPU_VA_SAME`); anywhere otherwise.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn uav_buffer_at(&self, size: u64, at: Option<u64>) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -15870,17 +16005,28 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                not_resident(),
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
+        let create = || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a device-local buffer.
+            let made = unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    not_resident(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            };
+            made.map(|()| buffer)
+        };
+        let placed = at.and_then(|va| crate::gpuva::at_title(va, size, || create()?.ok_or_else(windows::core::Error::empty)));
+        let (made, buffer) = match placed {
+            Some(b) => (Ok(()), Some(b)),
+            None => match create() {
+                Ok(buffer) => (Ok(()), buffer),
+                Err(e) => (Err(e), None),
+            },
         };
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
@@ -17929,3 +18075,54 @@ mod gate_tests {
     }
 }
 
+
+/// Diagnostics: the parts of a submission's lists' steps that took 10 ms or more, said in one
+/// line when they come to 30 ms or more (at most a line every 200 ms).
+#[cfg(feature = "diagnostics")]
+struct SlowSteps {
+    began: std::time::Instant,
+    at: std::time::Instant,
+    long: Vec<(&'static str, u128)>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl SlowSteps {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self { began: now, at: now, long: Vec::new() }
+    }
+
+    /// The time since the last lap is `what`'s (`None`: no one's).
+    fn lap(&mut self, what: Option<&'static str>) {
+        let now = std::time::Instant::now();
+        let us = (now - self.at).as_micros();
+        self.at = now;
+        if let Some(what) = what
+            && us >= 10_000
+        {
+            match self.long.iter_mut().find(|(w, _)| *w == what) {
+                Some((_, all)) => *all += us,
+                None => self.long.push((what, us)),
+            }
+        }
+    }
+
+    fn said(&self, lists: usize) {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let all = self.began.elapsed().as_micros();
+        if all < 30_000 || self.long.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 200 {
+            return;
+        }
+        LAST.store(now, Ordering::Relaxed);
+        let parts: Vec<String> = self.long.iter().map(|(w, us)| format!("{w} {:.1} ms", *us as f64 / 1000.0)).collect();
+        tracing::info!(
+            "a submission's lists' steps took {:.1} ms ({lists} lists); parts of 10 ms or more: {}",
+            all as f64 / 1000.0,
+            parts.join(", ")
+        );
+    }
+}

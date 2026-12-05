@@ -136,6 +136,14 @@ fn coherent(memory: Option<HostMemory>, on: impl FnOnce() -> bool) -> bool {
 /// parts of its memory (`crate::shadow`'s `VEXPORT_GPU_READ_ONLY_WINDOW_ALIAS`). `None` where the device has no such
 /// memory (the caller asks `Host::mapped_card_memory` first) or refuses.
 pub(crate) fn mapped_heap_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8, ID3D12Heap)> {
+    if let Some(made) = ready::take(device, size) {
+        return Some(made);
+    }
+    make_mapped_heap_buffer(device, size)
+}
+
+/// [`mapped_heap_buffer`] made now, on the calling thread.
+fn make_mapped_heap_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8, ID3D12Heap)> {
     let bytes = size.max(1).next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: bytes,
@@ -293,4 +301,155 @@ mod tests {
         assert!(!separate(Some(HostMemory::Integrated { cache_coherent: false })));
         assert!(!separate(Some(HostMemory::Integrated { cache_coherent: true })));
     }
+}
+
+/// `VEXPORT_WINDOW_HEAPS_READY=<MiB>` (unset or 0: off): buffers of [`mapped_heap_buffer`] made ahead, by a thread
+/// of their own, in the sizes asked for lately, up to that many MiB in all and [`ready::EACH`] of a size. A new window
+/// of title memory in card memory the CPU maps is such a buffer, and a thread that needs one waited while the driver
+/// made the heap, made it resident and placed and mapped the buffer: in play-1203-221842 (Series X, driving) 108 of
+/// the 555 samples of the pass ahead of each frame (`crate::draw::record_passes_ahead_part`), which the submitting
+/// thread waits for at each frame's first submission, and earlier 315 of the translating threads'. A buffer taken from
+/// here is one never used, as a new one is; one asked for in a size none is ready of is made where it is asked, as
+/// before, and the size is noted for the thread to make some ahead.
+mod ready {
+    use super::{ID3D12Device, ID3D12Heap, ID3D12Resource};
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    /// Ready buffers of one size at most.
+    pub(super) const EACH: usize = 4;
+
+    /// A buffer made ahead and its heap. The CPU's pointer stays valid while the buffer lives.
+    struct Made(ID3D12Resource, usize, ID3D12Heap);
+    // SAFETY: D3D12 objects are free-threaded; the pointer is the buffer's mapping, used by whoever takes it.
+    unsafe impl Send for Made {}
+
+    #[derive(Default)]
+    struct Ready {
+        /// By size: buffers made and not taken yet.
+        made: HashMap<u64, Vec<Made>>,
+        /// Sizes to make one more of, oldest first.
+        wanted: VecDeque<u64>,
+        /// Bytes of the ready buffers and of those being made.
+        bytes: u64,
+        /// The device the thread makes them with.
+        device: Option<ID3D12Device>,
+        started: bool,
+    }
+    // SAFETY: as `Made`.
+    unsafe impl Send for Ready {}
+
+    static READY: OnceLock<Mutex<Ready>> = OnceLock::new();
+    static MORE: Condvar = Condvar::new();
+    /// Since the start: taken ready, asked for with none ready, made ahead.
+    pub(crate) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+    fn most() -> u64 {
+        static MOST: OnceLock<u64> = OnceLock::new();
+        *MOST.get_or_init(|| {
+            let mib = std::env::var("VEXPORT_WINDOW_HEAPS_READY").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(1024);
+            if mib > 0 {
+                tracing::info!(mib, "buffers of new windows in card memory the CPU maps made ahead by a thread of their own (VEXPORT_WINDOW_HEAPS_READY)");
+            }
+            mib << 20
+        })
+    }
+
+    /// Whether a size is noted for making ahead now: there is room for it beside those ready and being made, and
+    /// fewer than [`EACH`] of it are ready or wanted.
+    fn wants(ready: &Ready, size: u64, most: u64) -> bool {
+        let there = ready.made.get(&size).map_or(0, Vec::len) + ready.wanted.iter().filter(|&&w| w == size).count();
+        there < EACH && ready.bytes + size <= most
+    }
+
+    /// A buffer of `size` made ahead, if one is ready; the size noted for the thread to make another of either way.
+    pub(super) fn take(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8, ID3D12Heap)> {
+        let most = most();
+        if most == 0 || size == 0 || size > most / 4 {
+            return None;
+        }
+        let mut ready = READY.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+        let taken = ready.made.get_mut(&size).and_then(Vec::pop);
+        if let Some(Made(..)) = &taken {
+            ready.bytes -= size;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        STATS[usize::from(taken.is_none())].fetch_add(1, Relaxed);
+        if wants(&ready, size, most) {
+            ready.bytes += size;
+            ready.wanted.push_back(size);
+            if ready.device.is_none() {
+                ready.device = Some(device.clone());
+            }
+            if !ready.started {
+                ready.started = true;
+                let _ = std::thread::Builder::new().name("vexport-window-heaps".into()).spawn(work);
+            }
+            drop(ready);
+            MORE.notify_one();
+        }
+        let Made(buffer, data, heap) = taken?;
+        Some((buffer, data as *mut u8, heap))
+    }
+
+    fn work() {
+        let lock = READY.get_or_init(Mutex::default);
+        loop {
+            let (size, device) = {
+                let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(size) = ready.wanted.pop_front() {
+                        break (size, ready.device.clone());
+                    }
+                    ready = MORE.wait(ready).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let made = device.and_then(|d| super::make_mapped_heap_buffer(&d, size));
+            let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match made {
+                Some((buffer, data, heap)) => {
+                    STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ready.made.entry(size).or_default().push(Made(buffer, data as usize, heap));
+                }
+                // Refused (no room): not counted any more; asked for again at the next take of the size.
+                None => ready.bytes -= size,
+            }
+        }
+    }
+
+    /// For the memory line: taken ready, made where asked, made ahead; and the MiB ready now.
+    pub(crate) fn line() -> Option<String> {
+        if most() == 0 {
+            return None;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let ready = READY.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner()).bytes >> 20;
+        Some(format!(
+            "window buffers made ahead (VEXPORT_WINDOW_HEAPS_READY), since the start: {} taken ready, {} asked for with none ready, {} made ahead; {ready} MiB ready or being made",
+            STATS[0].load(Relaxed),
+            STATS[1].load(Relaxed),
+            STATS[2].load(Relaxed)
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_size_is_wanted_while_under_its_count_and_the_room() {
+            let mut ready = Ready::default();
+            assert!(wants(&ready, 1 << 20, 8 << 20));
+            ready.wanted.extend([1 << 20; EACH]);
+            assert!(!wants(&ready, 1 << 20, 64 << 20));
+            assert!(wants(&ready, 2 << 20, 64 << 20));
+            ready.bytes = 7 << 20;
+            assert!(!wants(&ready, 2 << 20, 8 << 20));
+        }
+    }
+}
+
+/// For the frame line: the window buffers made ahead (`VEXPORT_WINDOW_HEAPS_READY`).
+pub(crate) fn ready_line() -> Option<String> {
+    ready::line()
 }

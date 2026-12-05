@@ -86,11 +86,23 @@ pub(crate) fn hold() -> Duration {
         (p.last, p.mean_us)
     };
     let Some(last) = last else { return Duration::ZERO };
+    // Not while the next submissions already wait in the line behind this present: the presenting thread is the
+    // one that sends them, so a hold here delays the next frame by as much and the rate falls (play-1203-220717,
+    // Series X, driving at 10-18 a second: the hold was 13.3% of that thread's samples, its own sleep, while the
+    // frames it held back were ready). Only a present with nothing behind it is held: one that came early.
+    if !held_back_work(crate::queue::queued()) {
+        return Duration::ZERO;
+    }
     let wait = hold_for(fraction, mean_us, last.elapsed());
     if !wait.is_zero() {
         std::thread::sleep(wait);
     }
     wait
+}
+
+/// Whether a present may be held with `queued` submissions waiting behind it in the line: only with none.
+fn held_back_work(queued: u64) -> bool {
+    queued == 0
 }
 
 /// Right after the host's present returned: the interval since the last one goes into the mean
@@ -125,5 +137,9 @@ mod tests {
         // 0.9 of 70 ms is 63: a present 50 ms after the last waits 13, one 70 ms after none.
         assert_eq!(hold_for(0.9, 70_000.0, Duration::from_millis(50)), Duration::from_millis(13));
         assert_eq!(hold_for(0.9, 70_000.0, Duration::from_millis(70)), Duration::ZERO);
+        // Never with the next frame's work already waiting behind the present.
+        assert!(held_back_work(0));
+        assert!(!held_back_work(1));
+        assert!(!held_back_work(40));
     }
 }

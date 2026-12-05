@@ -184,8 +184,26 @@ fn kept_with(on_card: bool, pressured: bool) -> u64 {
     match (on_card, pressured) {
         (true, _) => 256 << 20,
         (false, false) => 768 << 20,
+        (false, true) if spare_fit() => 192 << 20,
         (false, true) => 128 << 20,
     }
+}
+
+/// `VEXPORT_SEND_SPARE_FIT=1` (off by default): the memory a submission's bytes are taken to is made in steps of 16
+/// MiB, not doubles, and 192 MB of it is kept while the PC is short of memory, not 128. By doubles a 71 MB send took
+/// 128 MB, and 128 MB kept was one such buffer: with two submissions in the air the next missed, and its new buffer
+/// was waited for until the card had it (`host::resident`). In play-1203-230306 (Series X, under pressure 165 s of
+/// 448) that wait was the stall of 4 s at frame 16059, as at frames 1908 and 2610 of the two runs before.
+fn spare_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VEXPORT_SEND_SPARE_FIT").is_some_and(|v| v == "1"))
+}
+
+/// The size memory of [`memory`] is made in for `size` bytes: 8 MiB at least; by doubles, or with `fit` in steps of
+/// 16 MiB.
+fn sized(size: u64, fit: bool) -> u64 {
+    let size = size.max(8 << 20);
+    if fit { size.next_multiple_of(16 << 20) } else { size.next_power_of_two() }
 }
 
 /// Lets go of spare memory past [`kept`] (called once a second while the PC is short of memory: what was kept
@@ -212,6 +230,12 @@ mod kept_tests {
         assert_eq!(super::kept_with(false, true), 128 * M);
         assert_eq!(super::kept_with(true, false), 256 * M);
         assert_eq!(super::kept_with(true, true), 256 * M);
+        // (Sizes: by doubles, or in steps of 16 MiB.)
+        assert_eq!(super::sized(71 * M, false), 128 * M);
+        assert_eq!(super::sized(71 * M, true), 80 * M);
+        assert_eq!(super::sized(1, false), 8 * M);
+        assert_eq!(super::sized(1, true), 16 * M);
+        assert_eq!(super::sized(32 * M, true), 32 * M);
     }
 }
 
@@ -237,7 +261,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = sized(size, spare_fit());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,

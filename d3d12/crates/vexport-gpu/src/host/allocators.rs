@@ -90,26 +90,33 @@ static POOL: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
 
 /// An allocator not taken for this long goes.
 const STALE_MS: u64 = 30_000;
+/// [`STALE_MS`] while the PC is short of memory. The pool's caps stay as they are then: a quarter of them (as it was)
+/// had the pool let go of ~1,050 allocators a second and make ~1,025 anew in session play-1204-111751 (3,700 given
+/// back a second, 64 kept), each new one memory of the driver's again (the device's share of the PC's memory 2,254 ->
+/// 2,986 MB against the run before without the switch). What is not taken again goes by age instead, and that is the
+/// surplus.
+const STALE_PRESSED_MS: u64 = 3_000;
 
-/// `VEXPORT_SHARED_ALLOCATORS_KEEP`: the most allocators the pool keeps (256; 8 to 4096).
+/// `VEXPORT_SHARED_ALLOCATORS_KEEP`: the most allocators the pool keeps (1024; 8 to 4096). It was 256, and a quarter
+/// of that while the PC was short of memory, under the ~700 lists recording or in flight at once in the world.
 fn keep_most() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| keep_of(std::env::var("VEXPORT_SHARED_ALLOCATORS_KEEP").ok().as_deref()))
 }
 
 fn keep_of(value: Option<&str>) -> usize {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(256usize).clamp(8, 4096)
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(1024usize).clamp(8, 4096)
 }
 
 /// `VEXPORT_SHARED_ALLOCATORS_CALLS`: the most title calls' worth the pool keeps, summed over its allocators
-/// (2,000,000; 10,000 to 100,000,000).
+/// (20,000,000; 10,000 to 100,000,000; it was 2,000,000).
 fn calls_most() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| calls_of(std::env::var("VEXPORT_SHARED_ALLOCATORS_CALLS").ok().as_deref()))
 }
 
 fn calls_of(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(2_000_000u64).clamp(10_000, 100_000_000)
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(20_000_000u64).clamp(10_000, 100_000_000)
 }
 
 /// An allocator for a list opening for recording: the last one given back, or a new one. Reset already.
@@ -140,21 +147,21 @@ pub(super) unsafe fn give(mut pooled: Pooled, calls: u64) {
     COUNTS[2].fetch_add(1, Relaxed);
     pooled.put_by = super::now_ms();
     let pressed = crate::residency::limited_host_ram();
-    let (keep, calls) = if pressed { (keep_most() / 4, calls_most() / 4) } else { (keep_most(), calls_most()) };
+    let stale = if pressed { STALE_PRESSED_MS } else { STALE_MS };
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(pooled);
-        over(&mut pool, keep, calls, super::now_ms())
+        over(&mut pool, keep_most(), calls_most(), stale, super::now_ms())
     };
     COUNTS[3].fetch_add(gone.len() as u64, Relaxed);
     // Let go outside the lock.
     drop(gone);
 }
 
-/// Takes out of `pool` (the last given back on top) those put by more than [`STALE_MS`] before `now`, then the
+/// Takes out of `pool` (the last given back on top) those put by more than `stale` ms before `now`, then the
 /// largest while it holds more than `keep` or more than `calls` calls' worth.
-fn over<T: Sizes>(pool: &mut Vec<T>, keep: usize, calls: u64, now: u64) -> Vec<T> {
-    let stale = pool.iter().take_while(|p| now.saturating_sub(p.put_by()) > STALE_MS).count();
+fn over<T: Sizes>(pool: &mut Vec<T>, keep: usize, calls: u64, stale: u64, now: u64) -> Vec<T> {
+    let stale = pool.iter().take_while(|p| now.saturating_sub(p.put_by()) > stale).count();
     let mut gone: Vec<T> = pool.drain(..stale).collect();
     let mut sum: u64 = pool.iter().map(Sizes::most).sum();
     while pool.len() > keep || (sum > calls && !pool.is_empty()) {
@@ -215,11 +222,11 @@ mod tests {
 
     #[test]
     fn the_pools_bounds_are_read_within_their_limits() {
-        assert_eq!(keep_of(None), 256);
+        assert_eq!(keep_of(None), 1024);
         assert_eq!(keep_of(Some(" 64 ")), 64);
         assert_eq!(keep_of(Some("1")), 8);
         assert_eq!(keep_of(Some("99999")), 4096);
-        assert_eq!(calls_of(None), 2_000_000);
+        assert_eq!(calls_of(None), 20_000_000);
         assert_eq!(calls_of(Some("5")), 10_000);
     }
 
@@ -255,12 +262,16 @@ mod tests {
     fn the_largest_go_first_and_the_stale_with_them() {
         let now = 100_000;
         let mut pool = vec![P(5, 1_000), P(10, now), P(900, now), P(20, now), P(30, now)];
-        let gone = over(&mut pool, 3, 1_000, now);
+        let gone = over(&mut pool, 3, 1_000, super::STALE_MS, now);
         assert_eq!(gone.iter().map(|p| p.0).collect::<Vec<_>>(), vec![5, 900]);
         assert_eq!(pool.iter().map(|p| p.0).collect::<Vec<_>>(), vec![10, 20, 30]);
         // Too much: the largest goes though the count is under.
-        let gone = over(&mut pool, 3, 35, now);
+        let gone = over(&mut pool, 3, 35, super::STALE_MS, now);
         assert_eq!(gone.iter().map(|p| p.0).collect::<Vec<_>>(), vec![30]);
         assert_eq!(pool.len(), 2);
+        // Short of memory: what was not taken for 3 s goes, whatever the caps.
+        let mut pool = vec![P(1, now - 5_000), P(2, now - 100)];
+        let gone = over(&mut pool, 1024, 1_000_000, super::STALE_PRESSED_MS, now);
+        assert_eq!(gone.iter().map(|p| p.0).collect::<Vec<_>>(), vec![1]);
     }
 }

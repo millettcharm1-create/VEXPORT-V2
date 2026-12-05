@@ -42,6 +42,9 @@ memchr = "2.8.3"
 mimalloc = { version = "0.1.52", default-features = false }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (MIT; the binding Apache-2.0): whole-buffer inflate, the fast path of DirectStorage zlib requests
+# (VEXPORT_INFLATE=libdeflate; zlib-rs stays the fallback). Builds libdeflate's C sources with the C compiler.
+libdeflater = "1.27.0"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).

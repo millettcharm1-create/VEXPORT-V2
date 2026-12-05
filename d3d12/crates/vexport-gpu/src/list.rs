@@ -251,6 +251,25 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// How many host lists [`IDLE`] keeps: `VEXPORT_HOST_LIST_IDLE_MOST` (8 to 512; unset: 512, [`IDLE_MOST`]). Each kept
+/// list holds the driver's memory for the most it ever recorded; in play-1203-105618 1,658 host lists were alive, 399
+/// of them idle, beside 621 of the driver's 32 MB write-combined blocks (8.2 GB). A list the full pool turns away goes
+/// with its allocator, as before; a frame that needs more makes new ones (the "host lists: N made by the host" count).
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("VEXPORT_HOST_LIST_IDLE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(IDLE_MOST.0, |n| n.clamp(8, IDLE_MOST.0));
+        if most != IDLE_MOST.0 {
+            tracing::info!(most, "host lists: at most this many kept idle (VEXPORT_HOST_LIST_IDLE_MOST)");
+        }
+        most
+    })
+}
+
 /// Host lists that have run, reset and closed again by the thread that recycles them ([`recycle`]), for
 /// [`detach`] and [`detach_parts`]: the title's list gets a new host list there, closed, as the title's next call on
 /// it is a reset. Taken from [`IDLE`] they were closed by the line's thread, which sends every submission (its
@@ -454,7 +473,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).push(Closed(host));
             continue;
         }
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -470,7 +489,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 fn keep_idle(host: crate::host::HostList) {
     let bytes = host.scratch_kept();
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+    if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
         let now = crate::host::now_ms();
         idle.0.push(Idle(host, bytes, now));
         idle.1 += bytes;

@@ -60,6 +60,56 @@ pub(super) fn bar_line_wanted(start: u64, len: u64) -> bool {
 /// Placements over a larger window's memory must lie on 64 KiB in its heap.
 const ALIGN: u64 = 64 << 10;
 
+/// Whether a new GPU read-only window with no larger one to be placed over first makes one for its whole 4 MiB
+/// cell(s), and is placed over that (`VEXPORT_GPU_READ_ONLY_WINDOW_CELLS=1`, off unless set).
+///
+/// [`alias_in`] places a window only over one made before it. In play-1204-151812 (Series X, an RTX 5070 Ti, a
+/// 32 GB PC) 12,917 GPU read-only windows (25.4 GB) found none, and the 3,831 MB of windows alive lay over 2,396 MB
+/// of title memory: 1,426 MB of them wholly inside a larger window that came after them, each copied and refreshed
+/// once for each window holding it. A window for the cell, made first, holds every window asked for in it later (on
+/// the 1 MiB grid, a tail of the cell, a length that ends in another MiB). It is filled only where they are refreshed
+/// (a page never copied is copied at its first refresh: `CopiedState`), so the cell costs room in card memory the CPU
+/// maps, not copies; and only there: in the PC's memory a cell would cost the PC's memory the finer grid saved.
+pub(super) fn cells() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VEXPORT_GPU_READ_ONLY_WINDOW_CELLS").is_some_and(|v| v == "1"))
+}
+
+/// The window made for the cell(s) of a new window `[start, start + len)` ([`cells`]), if it is to be one: the cells
+/// of `cell` bytes it lies in, cut to the run of GPU read-only memory around it, on [`ALIGN`]. `None` when the
+/// window is not to be placed over another ([`wanted`]) or the cut leaves nothing larger than it.
+pub(super) fn cell_root(start: u64, len: u64, cell: u64) -> Option<(u64, u64)> {
+    if !cells() || !wanted(start, len) {
+        return None;
+    }
+    let from = start & !(cell - 1);
+    let to = (start + len).next_multiple_of(cell);
+    let parts = crate::memclass::parts_where(from, to, |c| c == crate::memclass::Class::GpuReadOnly);
+    root_span(&parts, start, start + len)
+}
+
+/// Of `parts` (GPU read-only runs, in order), the span on [`ALIGN`] of the run (touching parts joined) that holds
+/// `[start, end)`; `None` if none holds it, if it would not lie on [`ALIGN`] from the span's start or the span is no
+/// larger.
+fn root_span(parts: &[(u64, u64)], start: u64, end: u64) -> Option<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &(from, to) in parts {
+        match runs.last_mut() {
+            Some(last) if last.1 == from => last.1 = to,
+            _ => runs.push((from, to)),
+        }
+    }
+    let &(from, to) = runs.iter().find(|&&(from, to)| from <= start && end <= to)?;
+    let root_start = from.next_multiple_of(ALIGN).min(start);
+    let root_end = (to / ALIGN * ALIGN).max(end);
+    ((start - root_start) % ALIGN == 0 && root_end - root_start > end - start).then_some((root_start, root_end - root_start))
+}
+
+/// A window made for a cell ([`cell_root`]) of `len` bytes.
+pub(super) fn cell_made(len: u64) {
+    count(CELLS, len);
+}
+
 /// Of `windows` ((start, bytes) and whether it may be placed over: in a heap of ours, of one side, a copy of its
 /// own), the one the window `(start, len)` is placed over: the longest that holds it, other than itself, at an offset
 /// on [`ALIGN`].
@@ -145,13 +195,14 @@ pub(super) fn bar_refused(len: u64) {
 /// larger one to be placed over; placements the device refused; refreshes of placed windows and the bytes the larger
 /// ones' refreshes took for them; GPU read-only windows in card memory the CPU maps past the line, and turned away at
 /// theirs.
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 const MADE: usize = 0;
 const NO_ROOT: usize = 2;
 const REFUSED: usize = 4;
 const FORWARDED: usize = 6;
 const BAR_PLACED: usize = 8;
 const BAR_REFUSED: usize = 10;
+const CELLS: usize = 12;
 
 /// Placed windows alive and their bytes.
 static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -163,11 +214,11 @@ fn count(what: usize, bytes: u64) {
 
 /// The window line's part: empty while neither strategy did anything.
 pub(super) fn text() -> String {
-    let n: [u64; 12] = std::array::from_fn(|i| COUNTS[i].load(Ordering::Relaxed));
+    let n: [u64; 14] = std::array::from_fn(|i| COUNTS[i].load(Ordering::Relaxed));
     text_of(&n, [ALIVE[0].load(Ordering::Relaxed), ALIVE[1].load(Ordering::Relaxed)])
 }
 
-fn text_of(n: &[u64; 12], alive: [u64; 2]) -> String {
+fn text_of(n: &[u64; 14], alive: [u64; 2]) -> String {
     let mb = |i: usize| n[i] >> 20;
     let mut parts = Vec::new();
     if n[MADE] + n[NO_ROOT] + n[REFUSED] > 0 {
@@ -196,12 +247,19 @@ fn text_of(n: &[u64; 12], alive: [u64; 2]) -> String {
             mb(BAR_REFUSED + 1),
         ));
     }
+    if n[CELLS] > 0 {
+        parts.push(format!(
+            "GPU read-only windows made for their whole 4 MiB cell, for later windows in it to be placed over              (VEXPORT_GPU_READ_ONLY_WINDOW_CELLS): {} ({} MB) since the start",
+            n[CELLS],
+            mb(CELLS + 1),
+        ));
+    }
     parts.join("; ")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ALIGN, BAR_PLACED, MADE, root_of, text_of};
+    use super::{ALIGN, BAR_PLACED, CELLS, MADE, root_of, text_of};
     use crate::shadow::{PIECE, Shadow};
 
     /// Title memory of the test's own: committed, private.
@@ -280,7 +338,7 @@ mod tests {
 
     #[test]
     fn the_line_says_what_was_placed() {
-        let mut n = [0u64; 12];
+        let mut n = [0u64; 14];
         assert_eq!(text_of(&n, [0, 0]), "");
         n[MADE] = 3;
         n[MADE + 1] = 3 * M;
@@ -290,6 +348,37 @@ mod tests {
         n[BAR_PLACED] = 1;
         n[BAR_PLACED + 1] = M;
         assert!(text_of(&n, [2, 2 * M]).contains("past the usual line (VEXPORT_GPU_READ_ONLY_WINDOWS_BAR): 1 (1 MB)"));
+        n[CELLS] = 2;
+        n[CELLS + 1] = 8 * M;
+        assert!(text_of(&n, [2, 2 * M]).contains("(VEXPORT_GPU_READ_ONLY_WINDOW_CELLS): 2 (8 MB)"));
+    }
+
+    #[test]
+    fn a_cell_window_spans_the_read_only_run_on_64_kib() {
+        use super::root_span;
+        const MIB: u64 = 1 << 20;
+        let cell = 0x4000_0000u64;
+        // The whole cell read-only, in two touching parts: the cell, for a 1 MiB window in it.
+        let parts = [(cell, cell + 2 * MIB), (cell + 2 * MIB, cell + 4 * MIB)];
+        assert_eq!(root_span(&parts, cell + MIB, cell + 2 * MIB), Some((cell, 4 * MIB)));
+        // A run that begins and ends off 64 KiB: cut inward to it, never past the window.
+        let parts = [(cell + 0x1_8000, cell + 3 * MIB + 0x100)];
+        assert_eq!(root_span(&parts, cell + MIB, cell + 2 * MIB), Some((cell + 0x2_0000, 3 * MIB - 0x2_0000)));
+        // The window is the run: nothing larger.
+        let parts = [(cell + MIB, cell + 2 * MIB)];
+        assert_eq!(root_span(&parts, cell + MIB, cell + 2 * MIB), None);
+        // Not read-only around it, or only in a run that does not hold it.
+        assert_eq!(root_span(&[], cell, cell + MIB), None);
+        let parts = [(cell, cell + MIB), (cell + 3 * MIB, cell + 4 * MIB)];
+        assert_eq!(root_span(&parts, cell + MIB, cell + 2 * MIB), None);
+        // A window off 64 KiB from where the span would begin: none (placements lie on 64 KiB).
+        let parts = [(cell, cell + 4 * MIB)];
+        assert_eq!(root_span(&parts, cell + 0x1000, cell + 0x2000), None);
+        // Every window placed over it lies on 64 KiB from its start.
+        for start in (0..4 * MIB).step_by(256 << 10) {
+            let (s, _) = root_span(&parts, cell + start, cell + 4 * MIB).unwrap_or((cell, 0));
+            assert_eq!((cell + start - s) % ALIGN, 0);
+        }
     }
 
     /// On the card (an RTX 5070 Ti here): a buffer placed over a window's memory, in a block of shared buffers and

@@ -38,6 +38,9 @@ mod placement;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// Where our own allocations come from (`VEXPORT_ALLOC_SITES`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod allocsites;
 /// Who made the big private allocations the memory map lists (`VEXPORT_BIG_ALLOC_TRACE`).
 #[cfg(any(test, all(windows, feature = "diagnostics")))]
 mod bigalloc;
@@ -115,6 +118,9 @@ mod stretch;
 mod dlss;
 #[cfg(windows)]
 mod safecopy;
+/// Where write-combined memory the process maps lies: the PC's or the card's (`wcwhere`).
+#[cfg(all(windows, any(test, feature = "diagnostics")))]
+mod wcwhere;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
@@ -123,6 +129,10 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod memclass;
+#[cfg(windows)]
+mod gpuva;
+#[cfg(windows)]
+mod hashslab;
 #[cfg(windows)]
 mod policy;
 #[cfg(windows)]
@@ -168,6 +178,21 @@ pub fn trace_big_allocations() -> bool {
     }
     let value = std::env::var("VEXPORT_BIG_ALLOC_TRACE").ok();
     bigalloc::threshold_from(value.as_deref()).is_some_and(bigalloc::install)
+}
+
+/// Gives the calling thread's freed allocator memory back to the PC now (mimalloc's `mi_collect`; nothing without
+/// the `mimalloc` feature). mimalloc purges a thread's freed pages only when that thread allocates again, so a
+/// worker that goes idle after a burst of big buffers keeps them committed and in memory however short
+/// `VEXPORT_ALLOC_PURGE_MS` is (`dstorage.rs` `work`, `VEXPORT_DSTORAGE_COLLECT`).
+pub fn allocator_collect() {
+    #[cfg(feature = "mimalloc")]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: mimalloc's documented call; it acts on the calling thread's heap and the abandoned segments.
+        unsafe { mi_collect(true) };
+    }
 }
 
 /// How soon the process allocator (mimalloc, the `mimalloc` feature) gives freed memory back to the PC,
@@ -218,7 +243,40 @@ pub fn title_one_copy_sections() -> bool {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing,title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use memclass::{Class as MemoryClass, title_memory_class};
+pub use memclass::{Class as MemoryClass, title_memory_class, title_memory_gpu_never_writes};
+pub use shadow::{title_memory_buffer_straddles, title_memory_held_hook, title_memory_held_runs_hook};
+pub use watch::title_memory_became_private;
+
+/// Frames the title has begun so far (its frame waits that ended): what a watch for a hang looks at.
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
+
+/// The title's window, if it has made one (a visible top-level window of this process), as the handle's value:
+/// what a watch for a hang asks whether it still answers.
+#[cfg(windows)]
+pub fn title_window_handle() -> Option<isize> {
+    host::title_window_handle()
+}
+
+/// Bytes of title memory the GPU side gave up watching and copies whole from now on.
+pub fn title_memory_unwatched_bytes() -> u64 {
+    shadow::UNWATCHED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ranges the GPU side asked a part at a time because xmem holds runs of them (`VEXPORT_PAGES_WATCHED_PARTS`).
+pub fn title_memory_parts_asked() -> u64 {
+    shadow::PARTS_ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the GPU side reads or writes title memory in place (`VEXPORT_INPLACE`): then it opens title pages by
+/// their section, and xmem's write-watched copies of them (`VEXPORT_PAGES_WATCHED`) would not be what it sees.
+pub fn title_memory_in_place() -> bool {
+    inplace::level() > 0
+}
+/// The title's own GPU addresses (`VEXPORT_GPU_VA_CLAIM`, `gpuva`): xmem asks where to hand out title memory.
+#[cfg(windows)]
+pub use gpuva::{claim_on as gpu_va_claim_on, title_range as gpu_va_title_range};
 #[cfg(windows)]
 pub use host::set_window_look;
 #[cfg(windows)]
