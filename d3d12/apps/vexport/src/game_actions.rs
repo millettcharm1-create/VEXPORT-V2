@@ -793,6 +793,55 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
     })
 }
 
+/// The `]` key (`VK_OEM_6` on US and most layouts).
+const VK_NIGHT: i32 = 0xDD;
+
+/// The hour `]` sets (`VEXPORT_NIGHT_HOUR`, 0 to 23; midnight unless given).
+fn night_hour(setting: Option<&str>) -> i32 {
+    setting.and_then(|v| v.trim().parse::<i32>().ok()).filter(|h| (0..24).contains(h)).unwrap_or(0)
+}
+
+/// Whether `vk` is down with the title's window in front (not while typing elsewhere).
+fn own_key_down(vk: i32) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
+    }
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+    let mut owner = 0u32;
+    // SAFETY: plain queries; a null window gives process 0.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut owner);
+        owner == GetCurrentProcessId() && GetAsyncKeyState(vk) < 0
+    }
+}
+
+/// Asked for on 2026-12-04: `]` makes it night. A thread of its own looks at the key 20 times a second and, once
+/// for each press, asks the title's thread for [`night_hour`] (the time of day, as the menu's time item does).
+fn night_key() {
+    let hour = night_hour(std::env::var("VEXPORT_NIGHT_HOUR").ok().as_deref());
+    let spawned = std::thread::Builder::new().name("vexport-night-key".into()).spawn(move || {
+        let mut was = false;
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            let down = own_key_down(VK_NIGHT);
+            if down && !was {
+                log(&format!("] pressed: asking for {hour:02}:00 (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
+                ask(Request::Time { hour, minute: 0, second: 0 });
+            }
+            was = down;
+        }
+    });
+    match spawned {
+        Ok(_) => println!("game actions   ] sets the time to {hour:02}:00 (VEXPORT_NIGHT_HOUR)"),
+        Err(_) => log("the ] key's thread could not be started"),
+    }
+}
+
 /// Runs `VEXPORT_GAME_ACTIONS_RUN` on a thread of its own, which only queues.
 fn run_script(script: Vec<(f32, Command)>) {
     let spawned = std::thread::Builder::new().name("vexport-game-actions".into()).spawn(move || {
@@ -873,6 +922,7 @@ fn start(base: usize, info: &vexport_pe::ImageInfo, sites: Sites, hooked: Result
         return;
     }
     vexport_menu::knobs::provide_game(vexport_menu::knobs::GameHook { available, value, apply });
+    night_key();
     if let Ok(text) = std::env::var("VEXPORT_GAME_ACTIONS_RUN") {
         match parse_script(&text) {
             Ok(script) => run_script(script),
@@ -884,6 +934,16 @@ fn start(base: usize, info: &vexport_pe::ImageInfo, sites: Sites, hooked: Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_night_key_asks_for_midnight_unless_told() {
+        assert_eq!(night_hour(None), 0);
+        assert_eq!(night_hour(Some("22")), 22);
+        assert_eq!(night_hour(Some(" 3 ")), 3);
+        assert_eq!(night_hour(Some("24")), 0);
+        assert_eq!(night_hour(Some("-1")), 0);
+        assert_eq!(night_hour(Some("night")), 0);
+    }
 
     #[test]
     fn names_hash_as_the_title_hashes_them() {

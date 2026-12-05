@@ -9,9 +9,11 @@
 //! ~5,000 pipelines were made ahead (session play-1202-040835), and every crash seen so far came with under 1 GB
 //! free. The same idea, gated on free commit, took another port of the title (xcl, `gpu/recomp/dxc.rs`
 //! `wait_for_memory`: 6 GB of commit kept free, 1 GB more a compile) from dying in the driver's pipeline compiler at
-//! 28.7 GB of commit to 16-17 GB with its other change. Here physical memory is the gate: on this PC commit stayed
-//! 10-20 GB free while physical memory ran out. Not measured yet: the gate may leave pipelines unmade for longer
-//! (draws dropped, "SHADERS COMPILING") while memory is short.
+//! 28.7 GB of commit to 16-17 GB with its other change. Here the line is held against the lesser of physical memory
+//! free and commit left: on this PC commit first stayed 10-20 GB free while physical memory ran out, and then (the
+//! clock set to midnight at once, play-1204-202332) the compiler died at 321 MB of commit left with 3.2 GB of
+//! physical memory free. Under [`COMMIT_FLOOR`] of commit only one pipeline is made at a time. Not measured yet: the
+//! gate may leave pipelines unmade for longer (draws dropped, "SHADERS COMPILING") while memory is short.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -40,20 +42,33 @@ static DECIDING: Mutex<()> = Mutex::new(());
 /// Since the start: workers that waited, milliseconds they waited in all, and waits that ran out.
 static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// The PC's free physical memory in bytes, if Windows answers.
-fn free_physical() -> Option<u64> {
+/// Commit left below which only one pipeline is made at a time, whatever waits for it (draws, waits that ran out):
+/// the driver's compiler died with "LLVM ERROR: out of memory" at 321 MB of commit left while 3.2 GB of physical
+/// memory was free (play-1204-202332, the clock set to midnight at once: many new pipelines together).
+const COMMIT_FLOOR: u64 = 3 << 29;
+
+/// The PC's free physical memory and the commit left (what can still be allocated), in bytes, if Windows answers.
+fn free_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data, its size set, filled in by the call.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: as above.
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullAvailPhys)
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some((status.ullAvailPhys, status.ullAvailPageFile))
 }
 
-/// Whether a pipeline may be made now: `free` bytes free, `working` being made, `wanted` by a draw.
-fn admits(line: u64, free: Option<u64>, working: usize, wanted: bool, timed_out: bool) -> bool {
+/// Whether a pipeline may be made now: `free` (physical memory free, commit left), `working` being made, `wanted` by
+/// a draw. The line is held against the lesser of the two; under [`COMMIT_FLOOR`] of commit only one goes at a time.
+fn admits(line: u64, free: Option<(u64, u64)>, working: usize, wanted: bool, timed_out: bool) -> bool {
+    if working == 0 {
+        return true;
+    }
+    let Some((physical, commit)) = free else { return true };
+    if commit < COMMIT_FLOOR {
+        return false;
+    }
     let need = line.saturating_add(working as u64 * PER_PIPELINE);
-    working == 0 || timed_out || free.is_none_or(|f| f >= need) || (wanted && working < WANTED_AT_ONCE)
+    timed_out || physical.min(commit) >= need || (wanted && working < WANTED_AT_ONCE)
 }
 
 /// A pipeline let through the gate, until it is dropped.
@@ -78,7 +93,7 @@ pub(super) fn admit(wanted: bool) -> Admitted {
         {
             let _deciding = DECIDING.lock().unwrap_or_else(|e| e.into_inner());
             let timed_out = started.elapsed() >= TIMEOUT;
-            if admits(line, free_physical(), WORKING.load(Ordering::Acquire), wanted, timed_out) {
+            if admits(line, free_memory(), WORKING.load(Ordering::Acquire), wanted, timed_out) {
                 WORKING.fetch_add(1, Ordering::AcqRel);
                 if waited {
                     let ms = started.elapsed().as_millis() as u64;
@@ -113,25 +128,40 @@ pub(crate) fn waits() -> [u64; 3] {
 
 #[cfg(test)]
 mod tests {
-    use super::{PER_PIPELINE, admits};
+    use super::{COMMIT_FLOOR, PER_PIPELINE, admits};
 
     const GB: u64 = 1 << 30;
 
     #[test]
     fn the_gate_lets_one_through_and_waits_below_the_line() {
         let line = 6 * GB;
+        let both = |b: u64| Some((b, 40 * GB));
         // Nothing being made: through, whatever the memory.
-        assert!(admits(line, Some(0), 0, false, false));
+        assert!(admits(line, Some((0, 0)), 0, false, false));
         // Enough free for the line and the ones being made.
-        assert!(admits(line, Some(line + 2 * PER_PIPELINE), 2, false, false));
+        assert!(admits(line, both(line + 2 * PER_PIPELINE), 2, false, false));
         // Below it: an early one waits.
-        assert!(!admits(line, Some(line + PER_PIPELINE), 2, false, false));
+        assert!(!admits(line, both(line + PER_PIPELINE), 2, false, false));
         // A draw's goes, up to the few at once.
-        assert!(admits(line, Some(GB), 3, true, false));
-        assert!(!admits(line, Some(GB), 4, true, false));
+        assert!(admits(line, both(GB), 3, true, false));
+        assert!(!admits(line, both(GB), 4, true, false));
         // A wait that ran out goes.
-        assert!(admits(line, Some(0), 9, false, true));
+        assert!(admits(line, both(0), 9, false, true));
         // Windows did not answer: through.
         assert!(admits(line, None, 9, false, false));
+    }
+
+    /// play-1204-202332: 3.2 GB of physical memory free, 321 MB of commit left, and the driver's compiler out of
+    /// memory. The lesser of the two is held against the line, and under the floor one goes at a time, whatever
+    /// waits for it.
+    #[test]
+    fn commit_left_holds_the_gate_as_free_memory_does() {
+        let line = 4 * GB;
+        let crash = Some((3200 << 20, 321 << 20));
+        assert!(admits(line, crash, 0, true, false), "one alone still goes");
+        assert!(!admits(line, crash, 1, true, false), "a draw's waits");
+        assert!(!admits(line, crash, 1, false, true), "a wait that ran out waits");
+        assert!(!admits(line, Some((20 * GB, 2 * GB)), 2, false, false), "the lesser of the two is the line's");
+        assert!(admits(line, Some((20 * GB, COMMIT_FLOOR)), 1, true, false), "at the floor a draw's goes again");
     }
 }
