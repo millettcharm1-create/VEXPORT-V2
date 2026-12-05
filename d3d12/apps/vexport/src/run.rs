@@ -50,6 +50,9 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
+    // Return addresses named for the line of where our own allocations come from (`VEXPORT_ALLOC_SITES`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    vexport_gpu::allocsites::set_describer(|pc| vexport_loader::symbols::Symbols::global().describe(pc, true));
     // A title that relaunched itself: the old process must be gone first.
     vexport_hle::modules::lifecycle::wait_for_previous();
     let cfg = vexport_core::Config::load()?;
@@ -286,11 +289,80 @@ pub fn run(
     Ok(())
 }
 
+// `user32`'s answer to whether a window has stopped taking its messages (5 s without one).
+#[cfg(all(windows, feature = "diagnostics"))]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn IsHungAppWindow(hwnd: isize) -> i32;
+}
+
+/// Every thread's stack when the title stalls, written to `%LOCALAPPDATA%\Vexport\logs\hang-*.txt` (and to stderr)
+/// before a person closes the frozen game. Two things start a stall: no frame begun for `VEXPORT_HANG_STACKS` seconds
+/// (4; 0: off) once the first frame has begun (the title's own watchdog ends a frame wait of about 30 s with a
+/// deliberate write to address 0, play-1203-181644, 37 s after its last frame), and the title's window not answering
+/// for 4 s (`IsHungAppWindow`), which also holds before the first frame. The first dump of a stall comes with a
+/// minidump (`VEXPORT_HANG_DUMP=0`: none). Again for the same stall every 8 s, at most 6 dumps a stall and 20 a run;
+/// a new frame and a window that answers end the stall.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn hang_stacks() {
+    use std::time::{Duration, Instant};
+    let seconds = std::env::var("VEXPORT_HANG_STACKS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4);
+    if seconds == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("vexport hang stacks".into()).spawn(move || {
+        const AGAIN: Duration = Duration::from_secs(8);
+        const WINDOW: Duration = Duration::from_secs(4);
+        let (mut last, mut frame_since) = (0u64, Instant::now());
+        let mut hung_since: Option<Instant> = None;
+        // The stall being dumped: when its last dump was, and how many there were.
+        let (mut stall, mut in_stall, mut dumps) = (None::<Instant>, 0, 0);
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let now = vexport_gpu::frames_begun();
+            if now != last {
+                (last, frame_since) = (now, Instant::now());
+            }
+            let frames_stalled = now != 0 && frame_since.elapsed() >= Duration::from_secs(seconds);
+            // SAFETY: asks about a window handle; a stale one answers false.
+            let hung = vexport_gpu::title_window_handle().is_some_and(|w| unsafe { IsHungAppWindow(w) } != 0);
+            if hung {
+                hung_since.get_or_insert_with(Instant::now);
+            } else {
+                hung_since = None;
+            }
+            let window_stalled = hung_since.is_some_and(|t| t.elapsed() >= WINDOW);
+            if !frames_stalled && !window_stalled {
+                (stall, in_stall) = (None, 0);
+                continue;
+            }
+            if in_stall >= 6 || dumps >= 20 || stall.is_some_and(|t| t.elapsed() < AGAIN) {
+                continue;
+            }
+            let reason = if frames_stalled {
+                format!("no frame begun for {} s at frame {now}", frame_since.elapsed().as_secs())
+            } else {
+                format!("the window does not answer, {} s", hung_since.map_or(0, |t| t.elapsed().as_secs()))
+            };
+            stall = Some(Instant::now());
+            in_stall += 1;
+            dumps += 1;
+            let file = vexport_loader::dump_stacks_to_file(&reason);
+            if in_stall == 1 {
+                if let Some(file) = file {
+                    vexport_loader::write_minidump_beside(&file);
+                }
+            }
+        }
+    });
+}
+
 /// The debugging aids (README): scheduled stack dumps, watched values and
 /// memory saved on a crash.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &vexport_loader::LoadedImage, cfg: &vexport_core::Config) {
     vexport_loader::dump_stacks_on_schedule();
+    hang_stacks();
     vexport_loader::profile_on_schedule(vexport_hle::frame_phase);
     vexport_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);

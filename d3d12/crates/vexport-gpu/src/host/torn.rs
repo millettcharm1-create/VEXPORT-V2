@@ -21,8 +21,14 @@
 //! What it costs: pieces are fetched whole where a flight declared a part
 //! of one, and 64 KiB of what came down are hashed (some 4 us) just before
 //! they are merged, on the thread that merges them (`crate::land`).
+//!
+//! The pieces are those the compare cut: 64 KiB, or 4 KiB pages with
+//! `crate::policy::Strategy::CardCompare4K`. A suspect is kept as the
+//! offsets of its piece in its copy, so that one found at one grain is
+//! fetched by the pieces of the other that overlap it, until each part of
+//! it has been found whole.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicU8;
 
 use super::*;
@@ -35,34 +41,62 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VEXPORT_FETCH_CHECK").is_some_and(|v| v == "1"))
 }
 
-/// A piece: its copy's number, and the piece.
-pub(super) type Piece = (u64, u32);
+/// A piece: its copy's number, and its offsets in the copy (all of the
+/// piece, as the compare cut it).
+pub(super) type Piece = (u64, usize, usize);
 
 /// Since the last frame-rate line: pieces fetched and hashed, those found
 /// suspect, and those fetched because an earlier fetch was.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// The pieces whose last fetch was not what a flight ended with.
+/// The pieces whose last fetch was not what a flight ended with: by copy,
+/// their offsets.
 #[derive(Default)]
-pub(super) struct Suspects(HashSet<Piece>);
+pub(super) struct Suspects(HashMap<u64, Vec<(usize, usize)>>);
 
 impl Suspects {
     /// Whether a flight that may write `piece` fetches it, its compare
-    /// having flagged it or not.
-    pub(super) fn wanted(&self, piece: Piece, flagged: bool) -> bool {
-        flagged || (!self.0.is_empty() && self.0.contains(&piece))
+    /// having flagged it or not: flagged, or a suspect overlaps it.
+    pub(super) fn wanted(&self, (copy, lo, hi): Piece, flagged: bool) -> bool {
+        flagged || (!self.0.is_empty() && self.0.get(&copy).is_some_and(|all| all.iter().any(|&(a, b)| a < hi && lo < b)))
     }
 
     /// `piece` was fetched; `same`: it was what the last of the flights
-    /// landed ended with.
-    pub(super) fn fetched(&mut self, piece: Piece, same: bool) {
+    /// landed ended with. Found so, it is no part of a suspect any more (a
+    /// suspect of the other grain keeps what lies outside it).
+    pub(super) fn fetched(&mut self, (copy, lo, hi): Piece, same: bool) {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         if same {
-            if self.0.remove(&piece) {
-                STATS[2].fetch_add(1, Ordering::Relaxed);
+            let Some(all) = self.0.get_mut(&copy) else {
+                return;
+            };
+            if !all.iter().any(|&(a, b)| a < hi && lo < b) {
+                return;
+            }
+            STATS[2].fetch_add(1, Ordering::Relaxed);
+            let mut left = Vec::with_capacity(all.len() + 1);
+            for &(a, b) in all.iter() {
+                if a >= hi || lo >= b {
+                    left.push((a, b));
+                    continue;
+                }
+                if a < lo {
+                    left.push((a, lo));
+                }
+                if hi < b {
+                    left.push((hi, b));
+                }
+            }
+            if left.is_empty() {
+                self.0.remove(&copy);
+            } else {
+                *all = left;
             }
         } else {
-            self.0.insert(piece);
+            let all = self.0.entry(copy).or_default();
+            if !all.contains(&(lo, hi)) {
+                all.push((lo, hi));
+            }
             STATS[1].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -91,17 +125,47 @@ pub(super) struct Check {
 impl Check {
     /// For `landed`, parts of pieces that `plans` may have written, whose
     /// compares' results are in `differs`: the parts are given their places
-    /// in the pieces that come down.
-    pub(super) fn new<'a>(plans: impl Iterator<Item = &'a CardPlan>, differs: &[u32], landed: &mut [Landed]) -> Check {
-        let mut index: HashMap<Piece, usize> = HashMap::new();
+    /// in the pieces that come down. The plans' compares cut pieces of the
+    /// grain of `shift` (plans in the air together share one: the grain
+    /// changes only when none is, `Host::card_before`).
+    ///
+    /// What is landed is first cut where the pieces of that grain end: a
+    /// landing joins the parts of one copy that touch in a 64 KiB block of
+    /// title memory (`crate::land::ordered`), one piece at 64 KiB but
+    /// several pages at 4 KiB, and each piece comes down in a place of its
+    /// own. (Uncut, a run of pages was read from its first page's place:
+    /// the bytes after that page were another's, or what an earlier fetch
+    /// left there, and went into title memory as if the card had written
+    /// them.)
+    pub(super) fn new<'a>(
+        plans: impl Iterator<Item = &'a CardPlan>,
+        differs: &[u32],
+        landed: &mut Vec<Landed>,
+        shift: u32,
+    ) -> Check {
+        let end_of = |shadow: &crate::shadow::Shadow, at: usize| shadow.card_piece_whole(shadow.card_piece_of(at, shift), shift).1;
+        if landed.iter().any(|(shadow, lo, hi, _)| *hi > end_of(shadow, *lo)) {
+            let mut cut = Vec::with_capacity(landed.len() * 2);
+            for (shadow, lo, hi, at) in landed.drain(..) {
+                let mut from = lo;
+                while from < hi {
+                    let end = end_of(&shadow, from);
+                    let end = if end > from { end.min(hi) } else { hi };
+                    cut.push((shadow.clone(), from, end, at));
+                    from = end;
+                }
+            }
+            *landed = cut;
+        }
+        let mut index: HashMap<(u64, u32), usize> = HashMap::new();
         let (mut copies, mut of, mut within, mut total) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
-        for (shadow, lo, _, at) in landed {
-            let number = shadow.card_piece_of(*lo);
-            let piece = (shadow.id(), number);
-            let i = *index.entry(piece).or_insert_with(|| {
-                let (from, to) = shadow.card_hashed(number);
+        for (shadow, lo, _, at) in landed.iter_mut() {
+            let number = shadow.card_piece_of(*lo, shift);
+            let i = *index.entry((shadow.id(), number)).or_insert_with(|| {
+                let (from, to) = shadow.card_hashed(number, shift);
+                let (whole_lo, whole_hi) = shadow.card_piece_whole(number, shift);
                 copies.push((shadow.clone(), from, to, total));
-                of.push((piece, None));
+                of.push(((shadow.id(), whole_lo, whole_hi), None));
                 total += (to - from) as u64;
                 copies.len() - 1
             });
@@ -109,7 +173,7 @@ impl Check {
             within.push(i);
         }
         // (The last flight's stands.)
-        for r in plans.flat_map(|plan| &plan.ranges).filter(|r| r.compared && !r.picked) {
+        for r in plans.flat_map(|plan| &plan.ranges).filter(|r| r.compared && !r.picked && r.span.shift == shift) {
             for p in 0..r.span.pieces {
                 if let Some(&i) = index.get(&(r.shadow.id(), r.span.first + p))
                     && let Some(&d) = differs.get((r.at + p) as usize)
@@ -263,7 +327,7 @@ mod tests {
     /// a later flight is at some step. Returns what the CPU's side holds in
     /// the end, and the fetches.
     fn landed(flights: &[&[u32]], seen: &[(usize, usize)], check: bool) -> (u32, u32) {
-        let piece: Piece = (1, 0);
+        let piece: Piece = (1, 0, 64 << 10);
         let mut suspects = Suspects::default();
         let (mut held, mut ended, mut fetches) = (0, 0, 0);
         for (f, steps) in flights.iter().enumerate() {
@@ -298,6 +362,110 @@ mod tests {
         // Fetched whole: no more fetches than without the check.
         assert_eq!(landed(&four, &[(0, 2), (1, 2), (2, 2), (3, 2)], true), (5, 1));
         assert_eq!(landed(&four, &[(0, 2), (1, 2), (2, 2), (3, 2)], false), (5, 1));
+    }
+
+    /// A suspect found at one grain is fetched by every piece of the other
+    /// that overlaps it, and stops being one part by part as those parts
+    /// are found whole; one found at 4 KiB is fetched by its 64 KiB piece.
+    #[test]
+    fn a_suspect_is_kept_across_grains() {
+        const PAGE: usize = 4 << 10;
+        let mut suspects = Suspects::default();
+        // A 64 KiB piece of copy 7 was caught in between.
+        suspects.fetched((7, 0x10000, 0x20000), false);
+        assert!(suspects.wanted((7, 0x10000, 0x20000), false));
+        assert!(!suspects.wanted((7, 0, 0x10000), false), "the piece before");
+        assert!(!suspects.wanted((8, 0x10000, 0x20000), false), "another copy");
+        // Its pages are wanted at 4 KiB, flagged or not; the pages around it are not.
+        assert!((0..16).all(|i| suspects.wanted((7, 0x10000 + i * PAGE, 0x10000 + (i + 1) * PAGE), false)));
+        assert!(!suspects.wanted((7, 0x20000, 0x20000 + PAGE), false));
+        // Pages found whole leave it, one by one; the rest stays wanted.
+        suspects.fetched((7, 0x10000, 0x10000 + PAGE), true);
+        suspects.fetched((7, 0x18000, 0x18000 + PAGE), true);
+        assert!(!suspects.wanted((7, 0x10000, 0x10000 + PAGE), false));
+        assert!(!suspects.wanted((7, 0x18000, 0x18000 + PAGE), false));
+        assert!(suspects.wanted((7, 0x11000, 0x11000 + PAGE), false));
+        assert!(suspects.wanted((7, 0x1f000, 0x20000), false));
+        // All of it found whole at 64 KiB: no suspect is left.
+        suspects.fetched((7, 0x10000, 0x20000), true);
+        assert!(suspects.0.is_empty());
+        // A page caught at 4 KiB is fetched by its 64 KiB piece, which clears it.
+        suspects.fetched((7, 0x23000, 0x24000), false);
+        suspects.fetched((7, 0x23000, 0x24000), false);
+        assert_eq!(suspects.0[&7].len(), 1, "noted once");
+        assert!(suspects.wanted((7, 0x20000, 0x30000), false));
+        suspects.fetched((7, 0x20000, 0x30000), true);
+        assert!(!suspects.wanted((7, 0x20000, 0x30000), false));
+    }
+
+    /// What a landing merges of each piece comes from that piece's own bytes,
+    /// at both grains. A landing joins the pieces of one copy that touch in a
+    /// 64 KiB block of title memory (`crate::land::ordered`); with the check
+    /// each compare piece comes down whole, in a place of its own. At 64 KiB a
+    /// joined run lies in one piece; at 4 KiB it is several pages, and the
+    /// merge read all of it from the first page's place: the second page's
+    /// bytes were another page's (or what an earlier fetch left there), merged
+    /// into title memory as if the card had written them.
+    #[test]
+    fn joined_pieces_land_from_their_own_bytes() {
+        use crate::shadow::{FINE_SHIFT, PIECE_SHIFT};
+        const LEN: usize = 5 * 65536 + 3000;
+        // The card side's bytes (the copy's offsets), past the copy to its hashed end.
+        let card: Vec<u8> = (0..LEN + 64).map(|i| (i * 7 + i / 4093) as u8).collect();
+        let mut held = vec![0u8; LEN];
+        for start in [0x10_0000usize, 0x10_0340, 0x10_ff00] {
+            let shadow = crate::shadow::Shadow::unbacked(start as u64, held.as_mut_ptr(), LEN as u64, true);
+            for shift in [PIECE_SHIFT, FINE_SHIFT] {
+                // Declared ranges (title addresses), every piece of them flagged, as
+                // `Host::relay_card_back` gathers them.
+                let declared = [
+                    (start + 0x2000, start + 0x9000),
+                    (start + 0x9000, start + 0xb010),
+                    (start + 3 * 65536 - 100, start + 3 * 65536 + 5000),
+                    (start + LEN - 9000, start + LEN),
+                    (start, start + 40),
+                ];
+                let mut gathered: Vec<(usize, usize)> = Vec::new();
+                for (a, b) in declared {
+                    let span = shadow.card_span(a, b, shift).expect("in the copy");
+                    for p in 0..span.pieces {
+                        let (lo, hi) = shadow.card_piece(&span, p);
+                        if lo < hi && !gathered.contains(&(lo, hi)) {
+                            gathered.push((lo, hi));
+                        }
+                    }
+                }
+                // In the order they are landed, joined where they touch.
+                let keys: Vec<crate::land::Piece> = gathered.iter().map(|&(lo, hi)| (shadow.id(), start + lo, hi - lo)).collect();
+                let mut landed: Vec<Landed> = crate::land::ordered(&keys)
+                    .into_iter()
+                    .map(|(_, title, len)| (shadow.clone(), title - start, title - start + len, 0))
+                    .collect();
+                if shift == FINE_SHIFT {
+                    assert!(landed.len() < gathered.len(), "pages joined (start {start:#x})");
+                }
+                let lands: Vec<(usize, usize)> = landed.iter().map(|l| (l.1, l.2)).collect();
+                let check = Check::new(std::iter::empty(), &[], &mut landed, shift);
+                // The fetch: each copy's bytes at its place.
+                let mut fetched = vec![0xEEu8; check.total as usize];
+                for (_, from, to, at) in &check.copies {
+                    fetched[*at as usize..*at as usize + (to - from)].copy_from_slice(&card[*from..*to]);
+                }
+                // Every byte that was to land, once, read from its own piece.
+                let mut bytes: Vec<(usize, usize)> = landed.iter().map(|l| (l.1, l.2)).collect();
+                bytes.sort_unstable();
+                assert!(bytes.windows(2).all(|w| w[0].1 <= w[1].0), "no byte twice (start {start:#x}, shift {shift})");
+                assert_eq!(bytes.iter().map(|b| b.1 - b.0).sum::<usize>(), lands.iter().map(|b| b.1 - b.0).sum::<usize>());
+                for (_, lo, hi, at) in &landed {
+                    let at = *at as usize;
+                    assert!(at + (hi - lo) <= fetched.len(), "piece {lo:#x}..{hi:#x} read past the fetch (start {start:#x}, shift {shift})");
+                    assert!(
+                        fetched[at..at + (hi - lo)] == card[*lo..*hi],
+                        "piece {lo:#x}..{hi:#x} landed from other bytes (start {start:#x}, shift {shift})"
+                    );
+                }
+            }
+        }
     }
 
     /// What the hash costs (ignored: a measurement): pieces that just came

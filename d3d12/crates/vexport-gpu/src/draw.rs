@@ -479,7 +479,7 @@ pub(crate) fn record_passes_ahead_part(list: &HostList, part: AheadPart) -> bool
     let do_buffers = buffers && part != AheadPart::Textures;
     let mut stage = crate::timeline::span("ahead of a frame: the heap's buffer views");
     if do_buffers {
-        for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+        for (shadow, from, to) in heap_buffer_pass(heap, host, frame, false) {
             shadow.refresh(list, from, to - from);
         }
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -518,6 +518,70 @@ pub(crate) fn record_passes_ahead_part(list: &HostList, part: AheadPart) -> bool
         }
     }
     true
+}
+
+/// Runs `record` with the texture pass held to `ms` milliseconds and `bytes` bytes (in place of the pass's own per
+/// frame): for the early recording of the textures' part (`crate::queue`'s `early_textures`), whatever is left is
+/// due at the present's.
+pub(crate) fn with_texture_budget<T>(ms: u64, bytes: u64, record: impl FnOnce() -> T) -> T {
+    PASS_BUDGET.set(Some((ms, bytes, false)));
+    let made = record();
+    PASS_BUDGET.set(None);
+    made
+}
+
+/// Whether the slots of the heap's buffer views written since the last pass are looked at early, right after each
+/// frame's first submission is sent ([`look_ahead_early`]), and the pass ahead of the next frame looks only at those
+/// written since (`VEXPORT_AHEAD_EARLY_LOOK=0`: all at the pass, as before; on by default while it is tested).
+///
+/// The pass ahead of a frame is recorded from the present before it on, and the line's thread waits for it at the
+/// frame's first submission: in play-1203-223631 (Series X, driving) 21 ms a frame of that thread, the pass's
+/// buffer views 18 ms of it, 96 % of that looking at slots (`heap_buffer_pass`: what each slot shows, its copy). The
+/// looking is split: early, by a thread of its own while the line sends the rest of the frame before; at the pass,
+/// only what was written since. A slot's refresh stays at the pass, for all slots as before.
+pub(crate) fn ahead_early_look() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VEXPORT_AHEAD_EARLY_LOOK").is_none_or(|v| v != "0");
+        tracing::info!(on, "slots of the heap's buffer views looked at early, after each frame's first submission (VEXPORT_AHEAD_EARLY_LOOK)");
+        on
+    })
+}
+
+/// Since the last line: early looks, slots looked at, microseconds.
+static EARLY_LOOKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame line: the early looks ([`ahead_early_look`]).
+pub(crate) fn early_look_line(frames: f64) -> Option<String> {
+    if !ahead_early_look() {
+        return None;
+    }
+    let n: Vec<u64> = EARLY_LOOKED.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    Some(format!(
+        "slots of the heap's buffer views looked at early (VEXPORT_AHEAD_EARLY_LOOK) per frame: {:.2} looks, {:.0} slots, {:.1} ms",
+        n[0] as f64 / frames,
+        n[1] as f64 / frames,
+        n[2] as f64 / 1000.0 / frames
+    ))
+}
+
+/// [`ahead_early_look`]: the slots written since the last pass and the part looked at again for no write, looked at
+/// now, without a list.
+pub(crate) fn look_ahead_early() {
+    let _recording = AHEAD_RECORDING.read().unwrap_or_else(|e| e.into_inner());
+    let at = AHEAD_HEAP.lock().unwrap_or_else(|e| e.into_inner()).0;
+    if at == 0 || crate::descriptor::with_heap(at, |_| ()).is_none() {
+        return;
+    }
+    let heap = crate::descriptor::heap(at as This);
+    let Some(host) = heap.host() else {
+        return;
+    };
+    if !(AHEAD_BUFFERS.load(Ordering::Relaxed) && host.strides_gpu().is_some()) {
+        return;
+    }
+    let _looking = crate::timeline::span("ahead of a frame: the heap's buffer views looked at early");
+    let _ = heap_buffer_pass(heap, host, crate::frame::current(), true);
 }
 
 /// For a test: [`record_passes_ahead`] into `list` as if a draw had had the
@@ -1625,6 +1689,8 @@ impl<T> SweepRanges<T> {
 #[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
+    /// An early look ([`look_ahead_early`]) did the looking again for no write since the last pass at a present.
+    early: bool,
     ranges: SweepRanges<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
@@ -2070,7 +2136,7 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
-fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
+fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64, early: bool) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
     // Per host heap: the host copy and range each slot's buffer view
     // reads, kept from pass to pass. Only the slots written since the
@@ -2080,8 +2146,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let changed = host.buffer_changes();
-    let all = kept.passes == 0 || (kept.passes % HEAP_ROUND == 0 && !heap_spread());
-    let slots = if all {
+    // With the early look ([`look_ahead_early`]) the looking again for no write (all slots at the first pass, a
+    // sixteenth at each, or all at every sixteenth) is the early look's: the pass at the present looks only at what
+    // was written since. (In play-1203-225008 the slots written were some 300 a frame and 0.1 ms; the sixteenth
+    // looked at again was most of the 18 ms.) Until the first early look, the pass does as before.
+    let late_only = !early && ahead_early_look() && kept.passes > 0 && kept.early;
+    let all = !late_only && (kept.passes == 0 || (kept.passes % HEAP_ROUND == 0 && !heap_spread()));
+    let slots = if late_only {
+        changed
+    } else if all {
         kept.ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
@@ -2101,7 +2174,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else {
         changed
     };
-    kept.passes += 1;
+    if !late_only {
+        kept.passes += 1;
+    }
+    // (Once: with no early look before the next pass, that one looks again for no write itself.)
+    kept.early = early;
+    // Slots a draw's table brings up to date in this frame, early: written still for the pass at the present, whose
+    // frame may be another (`copied_tabled` asks by frame).
+    let tabled_early = std::sync::Mutex::new(Vec::new());
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2123,6 +2203,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let look = |index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
+            if early {
+                tabled_early.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+            }
             return None;
         }
         let view = host.mirror_for_pass(index, heap.handle(index)?)?;
@@ -2181,6 +2264,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
+    }
+    if early {
+        // What a slot shows is noted; the refreshes are the pass's at the present, of all the slots as before.
+        // (Slots a draw's table had are given back as written, those of the part among them too: looked at then.)
+        host.buffer_changes_back(&tabled_early.into_inner().unwrap_or_else(|e| e.into_inner()));
+        EARLY_LOOKED[0].fetch_add(1, Ordering::Relaxed);
+        EARLY_LOOKED[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        EARLY_LOOKED[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return Vec::new();
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
@@ -3426,13 +3518,13 @@ impl State {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
-                    heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
+                    heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame, false))
                 })
                     .flatten()
                     .unwrap_or_default()
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+            for (shadow, from, to) in heap_buffer_pass(heap, host, frame, false) {
                 shadow.refresh(list, from, to - from);
             }
         }

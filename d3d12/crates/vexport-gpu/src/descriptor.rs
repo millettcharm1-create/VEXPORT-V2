@@ -2168,6 +2168,10 @@ mod tests {
         let (recorded, theirs) = crate::draw::test_record_passes_ahead(Some((h as usize, 4)), &list);
         assert!(recorded, "the passes over a live heap are recorded");
         assert_eq!(theirs, h as usize);
+        // An early look at what was written since (`VEXPORT_AHEAD_EARLY_LOOK`) leaves the pass as it was.
+        crate::draw::look_ahead_early();
+        let (recorded, theirs) = crate::draw::test_record_passes_ahead(None, &list);
+        assert!(recorded && theirs == h as usize, "the pass after an early look is recorded");
         // The title's last reference: the heap is taken out before it is freed.
         assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
         let (recorded, theirs) = crate::draw::test_record_passes_ahead(None, &list);
@@ -2177,6 +2181,31 @@ mod tests {
         assert!(!recorded);
         let _ = crate::draw::test_record_passes_ahead(Some((0, 0)), &list);
         list.close();
+    }
+
+    /// Slots an early look took from those written and did not look at are written still for the next pass.
+    #[cfg(windows)]
+    #[test]
+    fn slots_given_back_are_written_still_for_the_next_pass() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 8,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let host = heap(h).host().expect("a host view heap");
+        let _ = host.buffer_changes();
+        host.buffer_changes_back(&[3, 1]);
+        let mut back = host.buffer_changes();
+        back.sort_unstable();
+        assert_eq!(back, vec![1, 3]);
+        assert!(host.buffer_changes().is_empty(), "taken once");
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
     }
 
     #[test]

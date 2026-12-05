@@ -42,6 +42,8 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// Parsed once at start: the size of the largest command does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
@@ -187,6 +189,12 @@ fn main() -> Result<()> {
     // Vexport's settings names (VEXPORT_X for VEXPORT_X), before any thread starts.
     vexport::apply_settings_names();
     vexport_core::logging::init("info");
+    // How soon the allocator gives freed memory back (`VEXPORT_ALLOC_PURGE_MS`; mimalloc's defaults unset).
+    vexport_gpu::tune_allocator();
+    // Who makes the big private allocations, for the memory map's line (diagnostics builds; before the
+    // graphics runtime and the driver load).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    vexport_gpu::trace_big_allocations();
     // The audio recorder `run` starts for `VEXPORT_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if vexport_hle::modules::audio::capture::child() {

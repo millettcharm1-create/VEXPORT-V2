@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[env]
+# The C parts of dependencies (libdeflate-sys, mimalloc) in C11: Visual Studio 18's headers refuse C atomics below it
+# ("C atomics require C11 or later"), and libdeflate's sources use them.
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"

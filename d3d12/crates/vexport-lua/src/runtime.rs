@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use vexport_menu::model::Value as MenuValue;
 use vexport_menu::mods::{ModItem, ModKind, ModPage};
@@ -450,11 +450,6 @@ impl Runtime {
         }
         self.drew = true;
         self.after_pass();
-    }
-
-    /// The time `vexport.time()` counts from.
-    pub fn uptime(&self) -> Duration {
-        self.shared.borrow().started.elapsed()
     }
 
     #[cfg(test)]

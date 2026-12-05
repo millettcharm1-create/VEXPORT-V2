@@ -52,11 +52,17 @@
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
 # -PcGlyphs      a folder of your own pictures for the keyboard-and-mouse button prompts instead of the built-in key
 #                caps (docs/prompt_glyphs.md; both prompt movies are built before the start when missing)
+# -LowMemory     less of the PC's memory for copies of the game's memory, at a possible cost in fps (not measured in
+#                the game yet): GPU read-only memory read in place instead of copied (VEXPORT_TITLE_ONE_COPY=1; the
+#                card then reads it over PCIe), rebuildable copies dropped while RAM is short (VEXPORT_DROP_REBUILDABLE),
+#                freed copies not held for minutes while RAM is free (VEXPORT_KEEP_FREED=0) and fewer spare view
+#                buffers kept (VEXPORT_EXACT_SPARE_MB=64). -More overrides any of them.
 #
 # Builds d3d12/ when it is missing (d3d12\scripts\build-nvidia.ps1: the diag profile, with DLSS when NVIDIA's files
 # are there), keeps the caches and saves under -Data, and hands everything else to d3d12\scripts\play-nvidia.ps1:
 # -SeriesX, -Quality, -Adapter and -More pass through. Nothing goes online.
 param(
+    [switch]$NoMemoryCheck,
     [Parameter(Mandatory = $true)][string]$Game,
     [string]$Data = (Join-Path $env:LOCALAPPDATA "Vexport\d3d12"),
     [switch]$SeriesX,
@@ -88,6 +94,7 @@ param(
     [switch]$InPlaceHeap,
     [switch]$Log,
     [switch]$DryRun,
+    [switch]$LowMemory,
     [string]$PcGlyphs = ''
 )
 
@@ -131,6 +138,30 @@ if ($ramGB -lt 24) {
     Write-Host "This PC has $ramGB GB of RAM. The game uses 12 GB and more: with less than 32 GB expect heavy stutter and" -ForegroundColor Yellow
     Write-Host "crashes when the world loads. Close every other program first (browsers, Discord, launchers)." -ForegroundColor Yellow
 }
+# Vexport (2026-12-03): driving in the open world the game holds about 21 GB of RAM (session play-1203-115914); on a
+# 32 GB PC everything else must stay under about 4 GB to keep memory use under 80 %. The programs that hold the most
+# are listed before the start (closing them is the user's call: nothing is closed here). -NoMemoryCheck: not listed.
+if (-not $NoMemoryCheck) {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $totalGB = $os.TotalVisibleMemorySize / 1MB
+    $own = @('powershell', 'pwsh', 'conhost', 'WindowsTerminal', 'vexport', 'cargo', 'rustc',
+        'svchost', 'MsMpEng', 'System', 'Registry', 'Memory Compression', 'dwm', 'explorer', 'csrss', 'lsass', 'wininit',
+        'services', 'smss', 'fontdrvhost', 'SearchHost', 'StartMenuExperienceHost', 'ShellExperienceHost', 'audiodg')
+    $heavy = Get-Process | Where-Object { $own -notcontains $_.ProcessName } | Group-Object ProcessName |
+        ForEach-Object { [pscustomobject]@{ Name = $_.Name; GB = ($_.Group | Measure-Object WorkingSet64 -Sum).Sum / 1GB } } |
+        Where-Object { $_.GB -ge 0.4 } | Sort-Object GB -Descending
+    $usedGB = $totalGB - $os.FreePhysicalMemory / 1MB
+    $peakGB = $usedGB + 21
+    if ($peakGB -gt 0.8 * $totalGB -and $heavy) {
+        $pct = [math]::Round(100 * [math]::Min($peakGB, $totalGB) / $totalGB)
+        Write-Host ("Memory: {0:N1} of {1:N1} GB already in use. With the game in the open world (about 21 GB) that is about {2} %." -f $usedGB, $totalGB, $pct) -ForegroundColor Yellow
+        Write-Host "To stay under 80 %, close some of these first:" -ForegroundColor Yellow
+        foreach ($p in $heavy) { Write-Host ("  {0,-28} {1,5:N1} GB" -f $p.Name, $p.GB) -ForegroundColor Yellow }
+        $free = ($heavy | Measure-Object GB -Sum).Sum
+        Write-Host ("Closing all of them frees about {0:N1} GB. Starting in 10 s (Ctrl+C to stop and close them first)." -f $free) -ForegroundColor Yellow
+        if (-not $DryRun) { Start-Sleep -Seconds 10 }
+    }
+}
 if (-not $DryRun -and ($Rebuild -or -not (Test-Path $exe))) {
     & (Join-Path $runtime "scripts\build-nvidia.ps1")
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
@@ -155,7 +186,27 @@ $env:VEXPORT_DATA_DIR = Join-Path $Data "data"
 
 # Leonida: Smooth Motion only with -SmoothMotion (it was the default for one start, which the title did not
 # survive; -NoSmoothMotion is kept and means the same as leaving -SmoothMotion out).
-$launch = @{ Exe = $title; Build = 'diag'; NoSmoothMotion = (-not $SmoothMotion); More = $More }
+# -LowMemory: the copy-saving settings, under whatever -More gives (which wins).
+if ($LowMemory) {
+    $lean = @{
+        VEXPORT_TITLE_ONE_COPY   = '1'
+        VEXPORT_DROP_REBUILDABLE = '1'
+        VEXPORT_KEEP_FREED       = '0'
+        VEXPORT_EXACT_SPARE_MB   = '64'
+    }
+    foreach ($k in $More.Keys) { $lean[$k] = $More[$k] }
+    $More = $lean
+}
+# The newer of target\diag and target\play (build-nvidia.ps1 -Profile play: the same code, optimized across crates),
+# so a play build is used until a newer diag build is made.
+$build = 'diag'
+$diagExe = Join-Path $runtime 'target\diag\vexport.exe'
+$playExe = Join-Path $runtime 'target\play\vexport.exe'
+if ((Test-Path $playExe) -and (-not (Test-Path $diagExe) -or (Get-Item $playExe).LastWriteTime -gt (Get-Item $diagExe).LastWriteTime)) {
+    $build = 'play'
+}
+Write-Host "build: target\$build"
+$launch = @{ Exe = $title; Build = $build; NoSmoothMotion = (-not $SmoothMotion); More = $More }
 # Leonida: the Series X profile is the default (the user's call: 1080p-1440p as on the bigger consoles).
 if (-not $SeriesS) {
     $launch.SeriesX = $true

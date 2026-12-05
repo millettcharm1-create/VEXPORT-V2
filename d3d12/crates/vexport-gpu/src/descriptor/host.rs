@@ -2616,6 +2616,13 @@ impl HostHeap {
         self.changed.take()
     }
 
+    /// Slots taken with [`HostHeap::buffer_changes`] and not looked at after all: changed still, for the next pass.
+    pub(crate) fn buffer_changes_back(&self, slots: &[u32]) {
+        for &index in slots {
+            self.changed.put(index);
+        }
+    }
+
     /// Whether title slot `index` may be in [`HostHeap::placed`]: one
     /// [`HostHeap::spanned`] has, or one past its end.
     fn may_be_spanned(&self, index: u32) -> bool {

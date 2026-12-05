@@ -1,15 +1,16 @@
-# Port status: Vexport, patched from VIctory
+# Port status: the Vulkan runtime and what it took from VIctory
 
-Vexport is the base: its runtime (`runtime/`: the `gta6rt` PE loader, the GDK
-shims and the D3D12.X-on-Vulkan layer) is what runs the title, and its shader
-pipeline (`tools/rdna2spirv.py`, RDNA2 → SPIR-V) is what translates the
-shaders. The game renders through **Vulkan**.
+**What players run today is the Rust Direct3D 12 runtime in `d3d12/`**: it builds as `vexport.exe` and
+`scripts/play-d3d12.ps1` (Windows) and `scripts/play-linux.sh` (Linux) start it. It grew from VIctory, through
+trustno1-coder/VIctory-NVIDIA and other forks ([d3d12/README.md](../d3d12/README.md) has where it stands, its
+settings and the credits; [d3d12/docs/architecture.md](../d3d12/docs/architecture.md) its crates).
 
-DexNom/VIctory (Rust, host Direct3D 12) already runs the title past boot. It is
-kept in this repository as a git subtree under `victory/` **only as the source
-of patches**: what it learned about the title (loader, system calls, memory
-model, GPU behaviour, shader rules) is ported into Vexport's code. Its runtime
-is used only as a reference to compare against, never as the shipped runtime.
+This page is the record of the other runtime, the earlier path: Vexport's C++ runtime (`runtime/`: the `gta6rt` PE
+loader, the GDK shims and the D3D12.X-on-Vulkan layer) with its shader pipeline (`tools/rdna2spirv.py`, RDNA2 →
+SPIR-V), where the game renders through **Vulkan** (`scripts/play.ps1`). While that was the base, DexNom/VIctory
+(Rust, host Direct3D 12) already ran the title past boot and was used as the source of patches: what it learned
+about the title (loader, system calls, memory model, GPU behaviour, shader rules) was ported into `runtime/`. The
+sections below are dated and describe that work; their measurements are of `gta6rt`, not of `vexport.exe`.
 
 Nothing from the game is in this repository. Runs read the user's own package
 in place; everything derived (shaders, caches, saves, captures, logs) lives in
@@ -19,10 +20,11 @@ work folders outside the repository (`G:\gta6port` on the test machine).
 
 | Path | What |
 |---|---|
-| `runtime/`, `tools/`, `make_game.py`, `Build.bat` | Vexport: the product |
-| `victory/` | DexNom/VIctory subtree with full history, the patch source. A background poller fetches `victory/main` every 15 minutes and speaks up only when new commits exist; they are then merged with `python -I scripts/sync_victory.py --merge` and reviewed for fixes to port |
-| `scripts/sync_victory.py` | Fetches `victory/main`, lists new commits, merges them with `git subtree pull` |
-| remote `victory7900` | avatarmanz/VIctory-7900XTX, a second patch source (fetch only, not merged: it diverges from DexNom's line, 408 commits ahead and 334 behind at the time of adding; much of its recent work is frame time). Also polled every 15 minutes in the background. Port from it commit by commit (`git show victory7900/main:<path>`) |
+| `d3d12/`, `scripts/play-d3d12.ps1` | The Rust host-D3D12 runtime (`vexport.exe`) and its launcher: what players run |
+| `runtime/`, `tools/`, `make_game.py`, `Build.bat` | The C++ Vulkan runtime (`gta6rt`) and the shader and asset tools this page is about |
+| `victory/` | Not in this checkout. While the Vulkan runtime was the base, DexNom/VIctory was kept here as a git subtree with full history, as the patch source; the sections below name files under it |
+| `scripts/sync_victory.py` | Fetches the `victory` remote, lists new commits and merges them into `victory/` with `git subtree pull`; it assumes that subtree |
+| remote `victory7900` | avatarmanz/VIctory-7900XTX, a second patch source at the time (fetch only, not merged: it diverged from DexNom's line, 408 commits ahead and 334 behind when added). Ported from commit by commit (`git show victory7900/main:<path>`) |
 | `tools/victory_saves.py` | Converts a VIctory data folder's saves and local storage into gta6rt's layout, so a save made under VIctory skips the first-boot screens |
 | `scripts/port_ctl.py` | Drives a reference run of VIctory's runtime (start, pad presses from a file, frame captures, fps lines, stop) |
 
@@ -285,9 +287,10 @@ saves), made under VIctory, is kept outside the repository:
 
 ## Changes on top of the merged sources
 
-- `victory/`: the stand-in pad command file (`VICTORY_MOVEMENT_FILE`) takes
-  every key of the stand-in pad's table, so menus can be driven by a script;
-  the user-facing name is Vexport instead of DexNom Runtime.
+- `victory/` (the subtree, not in this checkout): the stand-in pad command file
+  (`VICTORY_MOVEMENT_FILE`) takes every key of the stand-in pad's table, so menus
+  can be driven by a script; the user-facing name is Vexport instead of DexNom
+  Runtime.
 
 ## Pipelines off the title's thread (`port/pipelines`)
 
@@ -398,7 +401,7 @@ legal list's Next, Up Enter twice and Down Down Enter on the terms screen).
 Still open from this: culling is off for console pipelines until `VEXPORT_CONSOLE_CULL=1` is checked on screen; the
 world itself; a root signature that spills past the 32 user dwords (its dispatches are dropped).
 
-## Open items, in order
+## Open items on the Vulkan runtime, in order
 
 1. The world past the start screen: translate what each run captures (console stages, compute programs), then look
    at what draws.

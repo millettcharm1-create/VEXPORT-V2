@@ -3,7 +3,7 @@
 //! can be done anywhere, the handler of write faults included.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// What an event is.
@@ -166,6 +166,109 @@ const SHORTEST: u64 = 5;
 /// The stack of a wait or a list call this long is kept (microseconds).
 const DEEP: u64 = 50;
 
+/// Places in the table of span totals.
+const TOTALS: usize = 256;
+
+/// What the spans of one name added up to since the last line.
+struct Total {
+    /// The name's address (0: free) and length: a name is claimed by the
+    /// first span that finds the place free.
+    name: AtomicUsize,
+    len: AtomicUsize,
+    ticks: AtomicU64,
+    count: AtomicU64,
+    longest: AtomicU64,
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const FREE: Total = Total {
+    name: AtomicUsize::new(0),
+    len: AtomicUsize::new(0),
+    ticks: AtomicU64::new(0),
+    count: AtomicU64::new(0),
+    longest: AtomicU64::new(0),
+};
+static SPAN_TOTALS: [Total; TOTALS] = [FREE; TOTALS];
+/// Spans that found the table full.
+static TOTALS_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether spans are added up: always, unless `VEXPORT_SPAN_TOTALS=0` (read once).
+#[inline(always)]
+fn totals_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VEXPORT_SPAN_TOTALS").map(|v| v.trim() != "0").unwrap_or(true))
+}
+
+/// Adds a span of `name` that took `ticks`: no allocation and no lock, the
+/// name found by linear probing from its address.
+fn add_total(name: &'static str, ticks: u64) {
+    let at = name.as_ptr() as usize;
+    let first = (at >> 3).wrapping_mul(0x9E37_79B9) % TOTALS;
+    for i in 0..TOTALS {
+        let place = &SPAN_TOTALS[(first + i) % TOTALS];
+        let held = place.name.load(Ordering::Acquire);
+        let ours = held == at
+            || (held == 0
+                && match place.name.compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        place.len.store(name.len(), Ordering::Release);
+                        true
+                    }
+                    Err(now) => now == at,
+                });
+        if ours {
+            place.ticks.fetch_add(ticks, Ordering::Relaxed);
+            place.count.fetch_add(1, Ordering::Relaxed);
+            place.longest.fetch_max(ticks, Ordering::Relaxed);
+            return;
+        }
+    }
+    TOTALS_FULL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Once a second: the spans that took 5 ms or more in all since the last line, or 10 ms once, longest total
+/// first, per frame (`frames` is how many there were), then the totals begin again.
+pub(crate) fn span_totals_line(frames: f64) {
+    if !totals_on() || frames <= 0.0 {
+        return;
+    }
+    let to_ms = |t: u64| t as f64 * 1000.0 / frequency() as f64;
+    // Names from different sites can be the same text: they are one row.
+    let mut rows: Vec<(&'static str, u64, u64, u64)> = Vec::new();
+    for place in &SPAN_TOTALS {
+        let at = place.name.load(Ordering::Acquire);
+        let len = place.len.load(Ordering::Acquire);
+        if at == 0 || len == 0 {
+            continue;
+        }
+        let (ticks, count, longest) = (
+            place.ticks.swap(0, Ordering::Relaxed),
+            place.count.swap(0, Ordering::Relaxed),
+            place.longest.swap(0, Ordering::Relaxed),
+        );
+        // SAFETY: the address and length of a `&'static str` that `add_total` stored.
+        let name: &'static str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(at as *const u8, len)) };
+        match rows.iter_mut().find(|r| r.0 == name) {
+            Some(r) => (r.1, r.2, r.3) = (r.1 + ticks, r.2 + count, r.3.max(longest)),
+            None => rows.push((name, ticks, count, longest)),
+        }
+    }
+    rows.retain(|&(_, ticks, _, longest)| to_ms(ticks) >= 5.0 || to_ms(longest) >= 10.0);
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+    let text: Vec<String> = rows
+        .iter()
+        .map(|&(name, ticks, count, longest)| {
+            format!("{name} {:.2} ms/frame ({:.1}, longest {:.1} ms)", to_ms(ticks) / frames, count as f64 / frames, to_ms(longest))
+        })
+        .collect();
+    let full = TOTALS_FULL.swap(0, Ordering::Relaxed);
+    let full = if full > 0 { format!("; {full} spans found the table full") } else { String::new() };
+    tracing::info!("spans per frame (VEXPORT_SPAN_TOTALS=0 stops them): {}{full}", text.join("; "));
+}
+
 /// A span of ours: from where it is made until it is dropped.
 pub struct Span {
     name: &'static str,
@@ -178,7 +281,7 @@ pub struct Span {
 pub fn span(name: &'static str) -> Span {
     Span {
         name,
-        began: if on() { ticks() } else { 0 },
+        began: if on() || totals_on() { ticks() } else { 0 },
     }
 }
 
@@ -187,7 +290,7 @@ impl Span {
     #[inline(always)]
     pub fn next(&mut self, name: &'static str) {
         self.close();
-        (self.name, self.began) = (name, if on() { ticks() } else { 0 });
+        (self.name, self.began) = (name, if on() || totals_on() { ticks() } else { 0 });
     }
 
     /// The span ends here.
@@ -198,7 +301,11 @@ impl Span {
         let began = std::mem::take(&mut self.began);
         if began != 0 {
             let now = ticks();
-            if micros(now - began) >= SHORTEST {
+            let took = now.saturating_sub(began);
+            if totals_on() {
+                add_total(self.name, took);
+            }
+            if on() && micros(took) >= SHORTEST {
                 put(Kind::Span, self.name, (began, now), 0, 0, 0);
             }
         }

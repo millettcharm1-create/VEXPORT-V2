@@ -1275,6 +1275,47 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Placed over the title's own memory (`VEXPORT_INPLACE_TEXTURES`,
+    /// `crate::inplace::texture_for`): the heap opened on it and its bytes.
+    /// No staging buffer, no upload: the card reads the title's bytes.
+    in_place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// The bytes of its levels whose title bytes were all zero at the last
+    /// upload into it ([`HostTexture::note_unloaded`]; counted in
+    /// [`UNLOADED`] while it lives).
+    unloaded: std::sync::atomic::AtomicU64,
+}
+
+/// For the memory line, with or without `VEXPORT_TEXTURE_LOADED_LEVELS`:
+/// the bytes of host copies (with memory of their own) that stand for
+/// levels whose title bytes were all zero at their last upload (mapped, not
+/// loaded yet), and how many host copies have such a level. Another port
+/// of the title (victory-fork) found more than half its texture memory held
+/// for levels the game had not loaded; here not measured yet. The bytes are
+/// those of the staging buffer's subresources, which lay the levels out as
+/// the host copy does (`GetCopyableFootprints`), not the card's own size.
+#[cfg(windows)]
+pub(crate) static UNLOADED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+impl HostTexture {
+    /// The last upload into it put `bytes` of levels whose title bytes were
+    /// all zero ([`UNLOADED`]). Not for copies without memory of their own
+    /// (levels on demand count theirs on the tiles line; in place, none).
+    pub(crate) fn note_unloaded(&self, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bytes = if self.bytes == 0 { 0 } else { bytes.min(self.bytes) };
+        let before = self.unloaded.swap(bytes, Relaxed);
+        if before == bytes {
+            return;
+        }
+        UNLOADED[0].fetch_add(bytes, Relaxed);
+        UNLOADED[0].fetch_sub(before, Relaxed);
+        match (before, bytes) {
+            (0, _) => UNLOADED[1].fetch_add(1, Relaxed),
+            (_, 0) => UNLOADED[1].fetch_sub(1, Relaxed),
+            _ => 0,
+        };
+    }
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1874,9 +1915,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // What the upload can read: a console layout, no XOR mode
             // (`crate::texture` `staging`).
             let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+            // Loaded levels (`VEXPORT_TEXTURE_LOADED_LEVELS`): whether a
+            // level is loaded is known only when it is read, so a texture
+            // that holds all its levels now is made so too.
             let partly = readable
                 && bytes >= crate::tiles::floor()
-                && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
+                && (crate::tiles::loaded_only()
+                    || !crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
             let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).ok() } else { None };
@@ -1905,9 +1950,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 }
             }
         }
-        let texture = match texture {
-            Some(texture) => Ok(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+        // In place (`VEXPORT_INPLACE_TEXTURES`, off; with `VEXPORT_INPLACE`): a texture whose console layout is
+        // the host's row-major one is placed over its title memory and read where it lies ([`in_place_copy`]).
+        let placed = if texture.is_none() && base == 0 { in_place_copy(this, &r.desc, r.data() as u64, r.host.state) } else { None };
+        let texture = match (texture, &placed) {
+            (Some(texture), _) => Ok(texture),
+            (None, Some(placed)) => Ok(placed.texture.clone()),
+            (None, None) => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let texture = match texture {
             Ok(texture) => texture,
@@ -1942,9 +1991,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             );
         }
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
-        let mut host = match tiled {
-            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state),
+        let mut host = match (tiled, placed) {
+            (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
+            (None, Some(placed)) => HostTexture::new_in_place(placed, state),
+            (None, None) => HostTexture::new(texture, state),
         };
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -1974,6 +2024,90 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         r.host.used.store(now, Relaxed);
     }
     made.clone()
+}
+
+/// A host copy of title texture `this` (description `desc`, memory from `start`, created in `state`) placed over
+/// its title memory, if `VEXPORT_INPLACE` and `VEXPORT_INPLACE_TEXTURES` are on and the texture is one the host
+/// can read where it lies ([`crate::inplace::texture_shape`], [`crate::inplace::texture_for`]): its console
+/// layout is the host's row-major one. `None`: a host copy of its own, uploaded, as before.
+#[cfg(windows)]
+fn in_place_copy(this: This, desc: &ResourceDesc, start: u64, state: u32) -> Option<crate::inplace::PlacedTexture> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES};
+    if crate::inplace::level() == 0 || !crate::policy::on(crate::policy::Strategy::InPlaceTextures) {
+        return None;
+    }
+    const TEXTURE_2D: u32 = 3;
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    let layout = texture_layout(desc);
+    let plane = layout.as_ref().and_then(|t| t.planes.first()).map(|p| &p.layout);
+    let format = pc_format(desc.format);
+    let facts = crate::inplace::TextureFacts {
+        two_d: desc.dimension == TEXTURE_2D,
+        levels: u32::from(desc.mip_levels),
+        layers: u32::from(desc.depth_or_array_size),
+        samples: desc.sample_count.max(1),
+        written: desc.flags & TARGET_DEPTH_UNORDERED != 0,
+        planes: layout.as_ref().map_or(0, |t| t.planes.len()),
+        linear: plane.is_some_and(|l| l.desc.swizzle == texture::Swizzle::LINEAR),
+        block: plane.map_or(0, |l| l.desc.block),
+        depth_format: DEPTH_FORMATS.iter().any(|&(depth, _)| depth == format),
+        aliased: aliased(this),
+        start,
+    };
+    let shape = crate::inplace::texture_shape(&facts);
+    // The console's one level: pitch and a row of texels in bytes, rows, bytes.
+    let console = plane
+        .and_then(|l| {
+            let mip = l.mips.first()?;
+            let element = u64::from(l.desc.element_bytes);
+            Some((u64::from(mip.pitch) * element, mip.rows, l.size, u64::from(mip.width) * element))
+        })
+        .unwrap_or_default();
+    // The host's description, as `host_texture` makes it of a texture the title fills.
+    let mut d = *desc;
+    d.format = format;
+    d.layout = 0;
+    d.alignment = 0;
+    d.flags = 0;
+    // SAFETY: a resource description in the host's layout (checked size, same fields).
+    let host_desc = unsafe { (&raw const d).cast::<D3D12_RESOURCE_DESC>().read() };
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_for(0, crate::host::texture_state(state)) as i32);
+    crate::inplace::texture_for(shape, start, &host_desc, console, state)
+}
+
+/// Title memory `[at, at + len)` is about to be freed: the host copies placed over it
+/// ([`HostTexture::new_in_place`]) are let go, as idle ones are ([`let_go_idle`]), so that their heaps stop
+/// pinning its pages once no list or slot holds them; the next use makes a copy anew. How many went.
+#[cfg(windows)]
+pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let end = at.saturating_add(len);
+    let mut gone = Vec::new();
+    {
+        let all = textures();
+        for &texture in all.iter() {
+            // SAFETY: a texture leaves the table before it is freed, under the
+            // lock held here (`Drop for Resource`).
+            let r = unsafe { &*(texture as *const Resource) };
+            let start = r.data() as u64;
+            if start >= end || !fills(&r.desc) {
+                continue;
+            }
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((host, _)) = made.as_ref()
+                && let Some((_, bytes)) = &host.in_place
+                && start.saturating_add(*bytes) > at
+            {
+                r.host.wanted.store(u32::MAX, Relaxed);
+                gone.extend(made.take());
+            }
+        }
+    }
+    let n = gone.len() as u64;
+    for made in gone {
+        crate::host::retire(made);
+    }
+    n
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2801,7 +2935,22 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            in_place: None,
+            unloaded: Default::default(),
         }
+    }
+
+    /// A texture placed over the title's own memory (`crate::inplace::texture_for`):
+    /// counted as a host texture of no bytes (none of them are the card's).
+    fn new_in_place(placed: crate::inplace::PlacedTexture, state: u32) -> HostTexture {
+        let mut host = HostTexture::new_tiled_or_not(placed.texture, state, None);
+        host.in_place = Some((placed.heap, placed.bytes));
+        host
+    }
+
+    /// Whether it is placed over the title's own memory ([`HostTexture::new_in_place`]).
+    pub(crate) fn in_place(&self) -> bool {
+        self.in_place.is_some()
     }
 
     /// A texture made without memory of its own (`crate::tiles`): counted
@@ -2811,6 +2960,16 @@ impl HostTexture {
         state: u32,
         tiled: crate::tiles::Tiled,
     ) -> HostTexture {
+        HostTexture::new_tiled_or_not(texture, state, Some(tiled))
+    }
+
+    /// A host texture of no bytes of the card's own: [`HostTexture::new_tiled`],
+    /// or with no tiles [`HostTexture::new_in_place`].
+    fn new_tiled_or_not(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+        tiled: Option<crate::tiles::Tiled>,
+    ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
@@ -2819,13 +2978,15 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
-            tiled: Some(tiled),
+            tiled,
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            in_place: None,
+            unloaded: Default::default(),
         }
     }
 }
@@ -2836,9 +2997,17 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if let Some((_, bytes)) = &self.in_place {
+            crate::inplace::texture_gone(*bytes);
+        }
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        let unloaded = *self.unloaded.get_mut();
+        if unloaded != 0 {
+            UNLOADED[0].fetch_sub(unloaded, Relaxed);
+            UNLOADED[1].fetch_sub(1, Relaxed);
         }
     }
 }
@@ -3151,11 +3320,14 @@ impl OnDemand {
     /// Held levels get tiles only while the card has room ([`room`]).
     /// Returns whether a level is still without its tiles: the caller
     /// records the upload again later.
-    pub(crate) fn uploaded(&self, held: u32, memory: u64) -> bool {
+    /// `empty`: the title's levels left out of `held` as all zero
+    /// ([`crate::tiles::loaded_only`]).
+    pub(crate) fn uploaded(&self, held: u32, empty: u32, memory: u64) -> bool {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
+        let room = room(crate::host::host().and_then(|h| h.video_memory()));
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, empty, room);
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }

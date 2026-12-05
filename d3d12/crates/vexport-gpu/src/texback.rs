@@ -168,8 +168,9 @@ impl Target {
         // Keep the host copy independently of the title's resource lifetime.
         let host = crate::resource::host_copy(resource)?;
         // A host copy from a later level than the title's first has
-        // subresources numbered otherwise than the title's.
-        if host.base != 0 {
+        // subresources numbered otherwise than the title's. One placed over
+        // title memory (`VEXPORT_INPLACE_TEXTURES`) wrote it already.
+        if host.base != 0 || host.in_place() {
             return None;
         }
         let _mapping = crate::watch::title_memory_reading();

@@ -100,14 +100,6 @@ impl Config {
         })
     }
 
-    /// The game directory, or a helpful error if it is not configured.
-    pub fn require_game_dir(&self) -> Result<&Path> {
-        self.game_dir.as_deref().context(
-            "no game directory configured: set VEXPORT_GAME_DIR or [paths].game_dir in \
-             vexport.toml (see vexport.example.toml)",
-        )
-    }
-
     /// Returns `<cache>/<sub>`, creating it, after checking the asset policy.
     pub fn cache_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.cache_dir, sub)

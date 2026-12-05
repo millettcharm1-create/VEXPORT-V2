@@ -60,7 +60,10 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// The whole of its BLAKE3 (the shader table's key, the pipeline book's).
+    full: [u8; 32],
+    /// Its bytes, shared with its masked twins; may be let go ([`Body`]): read through [`Shader::container`].
+    container: Arc<Body>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -90,8 +93,8 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// For the memory lines: containers kept and the bytes of those held, translations kept and the bytes of their
+/// DXIL held (let go by [`let_go_code`]: [`Body`], [`Code`]).
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
@@ -111,6 +114,15 @@ pub(crate) fn kept() -> [u64; 7] {
         library::SAVED.load(Relaxed),
         library::TRIMMED_BYTES.load(Relaxed),
     ]
+}
+
+/// For the memory line: pipelines made ahead (`ahead::counts`): handed to the workers, given to the title, not
+/// matching the book, left out past `VEXPORT_PIPELINES_AHEAD_CAP`, let go by `VEXPORT_PIPELINES_AHEAD_LET_GO`, and
+/// waiting for the title now.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn ahead_counts() -> [u64; 6] {
+    ahead::counts()
 }
 
 /// Leonida: the program's own name in its container (`CS_WaterClip...`,
@@ -143,7 +155,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                full: *full.as_bytes(),
+                container: Arc::new(Body::new(bytes)),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -157,10 +170,226 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
+/// A shader container's bytes, which may be let go (`VEXPORT_SHADER_CONTAINER_LET_GO=1`, off unless set).
+///
+/// Every container the title passed was kept for as long as the process ran: about 187 MB by where it was asked
+/// for (`crate::allocsites`, play-1204-155321; Series X, an RTX 5070 Ti, a 32 GB PC at 450-850 MB free while
+/// driving). After its translation is made it is read only while a pipeline is made of it (the DXIL taken again
+/// from the shader cache, a program's name, the pipeline book's new shaders) or once by the bound-views check. Not
+/// asked for lately, it is written once to a file of this run's own ([`spill`], deleted when the process ends) and
+/// let go by [`let_go_code`]'s walk; [`Shader::container`] reads it back from there. A shader's masked twins share
+/// it.
+pub(crate) struct Body {
+    bytes: Mutex<Option<Arc<[u8]>>>,
+    pub(crate) len: usize,
+    /// When it was last asked for (`crate::host::now_ms`; 0 outside Windows, where it is never let go).
+    used: std::sync::atomic::AtomicU64,
+    /// Where it is in the spill file, once written there.
+    spilled: OnceLock<u64>,
+}
+
+impl Body {
+    fn new(bytes: &[u8]) -> Body {
+        Body {
+            bytes: Mutex::new(Some(bytes.into())),
+            len: bytes.len(),
+            used: std::sync::atomic::AtomicU64::new(now()),
+            spilled: OnceLock::new(),
+        }
+    }
+
+    /// The bytes, read back from the spill file if let go. A read that fails is logged and gives no bytes (the
+    /// shader then does not translate, or its DXIL is not taken again: its draws are dropped, logged as such).
+    fn get(&self, hash: &str) -> Arc<[u8]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.used.store(now(), Relaxed);
+        if let Some(held) = self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return held;
+        }
+        let Some(&at) = self.spilled.get() else {
+            tracing::error!(hash, "a shader container let go was never written to the spill file");
+            return Arc::from(Vec::new());
+        };
+        let read: Arc<[u8]> = match spill::read(at, self.len) {
+            Ok(read) => read.into(),
+            Err(e) => {
+                tracing::error!(hash, error = %e, "a shader container let go could not be read back from the spill file");
+                return Arc::from(Vec::new());
+            }
+        };
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(there) = bytes.as_ref() {
+            return there.clone();
+        }
+        *bytes = Some(read.clone());
+        KEPT[1].fetch_add(self.len as u64, Relaxed);
+        CONTAINER_COUNTS[1].fetch_add(1, Relaxed);
+        read
+    }
+
+    /// Lets the bytes go if not asked for since `before` (`crate::host::now_ms`), writing them to the spill file
+    /// first if they are not there yet: the bytes let go (0 if kept, or if the file cannot be written).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn let_go(&self, before: u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.used.load(Relaxed) >= before {
+            return 0;
+        }
+        if self.spilled.get().is_none() {
+            let Some(held) = self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                return 0;
+            };
+            match spill::write(&held) {
+                Ok(at) => {
+                    let _ = self.spilled.set(at);
+                }
+                Err(e) => {
+                    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(error = %e, "VEXPORT_SHADER_CONTAINER_LET_GO: the spill file cannot be written; containers are kept");
+                    }
+                    return 0;
+                }
+            }
+        }
+        let taken = self.bytes.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
+        if !taken {
+            return 0;
+        }
+        KEPT[1].fetch_sub((self.len as u64).min(KEPT[1].load(Relaxed)), Relaxed);
+        CONTAINER_COUNTS[0].fetch_add(1, Relaxed);
+        self.len
+    }
+}
+
+fn now() -> u64 {
+    #[cfg(windows)]
+    {
+        crate::host::now_ms()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Since the start: shader containers let go, and read back ([`Body`]).
+static CONTAINER_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the memory line: shader containers let go and read back since the start.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn container_counts() -> [u64; 2] {
+    CONTAINER_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether shader containers are let go when not asked for lately (`VEXPORT_SHADER_CONTAINER_LET_GO=1`).
+#[cfg(windows)]
+fn container_let_go() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VEXPORT_SHADER_CONTAINER_LET_GO").is_some_and(|v| v == "1"))
+}
+
+/// The file shader containers let go are kept in ([`Body`]): one per run, in the temporary folder, opened to be
+/// deleted when the process closes it (and so when it ends, however it ends). Written at the end, each container
+/// once; read by place from any thread.
+mod spill {
+    use std::fs::File;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+
+    static FILE: OnceLock<Result<File, String>> = OnceLock::new();
+    /// Where the next container goes (only [`write`] moves it, one writer at a time).
+    static END: Mutex<u64> = Mutex::new(0);
+
+    fn file() -> Result<&'static File, String> {
+        FILE.get_or_init(|| {
+            let path = std::env::temp_dir().join(format!("vexport-shader-containers-{}.bin", std::process::id()));
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).write(true).create(true).truncate(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // FILE_FLAG_DELETE_ON_CLOSE; FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE.
+                open.custom_flags(0x0400_0000).share_mode(0x7);
+            }
+            open.open(&path).map_err(|e| format!("{}: {e}", path.display()))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    #[cfg(windows)]
+    fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        while !bytes.is_empty() {
+            let n = file.seek_write(bytes, at)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[n..];
+            at += n as u64;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn read_at(file: &File, mut into: &mut [u8], mut at: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        while !into.is_empty() {
+            let n = file.seek_read(into, at)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            into = &mut into[n..];
+            at += n as u64;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn write_at(file: &File, bytes: &[u8], at: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(file, bytes, at)
+    }
+
+    #[cfg(not(windows))]
+    fn read_at(file: &File, into: &mut [u8], at: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(file, into, at)
+    }
+
+    /// Writes `bytes` at the file's end: where they are.
+    pub(super) fn write(bytes: &[u8]) -> Result<u64, String> {
+        let file = file()?;
+        let mut end = END.lock().unwrap_or_else(|e| e.into_inner());
+        let at = *end;
+        write_at(file, bytes, at).map_err(|e| e.to_string())?;
+        *end = at + bytes.len() as u64;
+        Ok(at)
+    }
+
+    /// The `len` bytes written at `at`.
+    pub(super) fn read(at: u64, len: usize) -> Result<Vec<u8>, String> {
+        let file = file()?;
+        let mut out = vec![0u8; len];
+        read_at(file, &mut out, at).map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+}
+
+impl Shader {
+    /// Its container's bytes, held for as long as the caller keeps them ([`Body`]: read back if let go).
+    pub(crate) fn container(&self) -> Arc<[u8]> {
+        self.container.get(&self.hash)
+    }
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// The translation, but for its DXIL (`host.dxil` is empty): that is [`Translated::code`], which may be let go
+    /// while no pipeline is being made of it ([`let_go_code`]).
     pub(crate) host: vexport_shader::emit::HostShader,
+    code: Code,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<vexport_shader::UsedResource>,
@@ -191,6 +420,141 @@ pub(crate) struct Translated {
     pub(crate) bound: std::sync::atomic::AtomicU8,
 }
 
+/// A translation's DXIL, which may be let go ([`let_go_code`], `VEXPORT_SHADER_CODE_LET_GO=1`, off unless set).
+///
+/// The DXIL of every shader translated was kept for as long as the process ran: 4,959 translations, 267 MB, in
+/// play-1204-151812 (Series X, an RTX 5070 Ti, a 32 GB PC at 450-850 MB free while driving), 194 MB of it from the
+/// shader cache's decode by where it was asked for (play-1204-155321). It is read only while a pipeline is made of
+/// it (its bytecode, the pipeline library's name, a rectangle geometry stage, a masked twin's position row), and
+/// the shader cache keeps it on disk by the container: let go when no pipeline asked for it lately, it is read
+/// again when one does ([`Shader::dxil`]). A pipeline made keeps no reference to it.
+#[cfg(windows)]
+struct Code {
+    bytes: Mutex<Option<Arc<[u8]>>>,
+    len: usize,
+    /// When it was last asked for (`crate::host::now_ms`).
+    used: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(windows)]
+impl Code {
+    fn new(dxil: Vec<u8>) -> Code {
+        Code {
+            len: dxil.len(),
+            bytes: Mutex::new(Some(dxil.into())),
+            used: std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
+        }
+    }
+
+    fn held(&self) -> Option<Arc<[u8]>> {
+        self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Lets the bytes go if not asked for since `before` (`crate::host::now_ms`): the bytes let go.
+    fn let_go(&self, before: u64) -> usize {
+        if self.used.load(std::sync::atomic::Ordering::Relaxed) >= before {
+            return 0;
+        }
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        if bytes.take().is_some() { self.len } else { 0 }
+    }
+}
+
+/// Since the start: translations' DXIL let go, and taken again ([`Shader::dxil`]).
+#[cfg(windows)]
+static CODE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether translations' DXIL is let go when not asked for lately (`VEXPORT_SHADER_CODE_LET_GO=1`).
+#[cfg(windows)]
+fn code_let_go() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VEXPORT_SHADER_CODE_LET_GO").is_some_and(|v| v == "1"))
+}
+
+/// How long a translation's DXIL stays after it was last asked for: [`CODE_IDLE_PRESSED_MS`] while the PC is short
+/// of memory, else this.
+#[cfg(windows)]
+const CODE_IDLE_MS: u64 = 120_000;
+#[cfg(windows)]
+const CODE_IDLE_PRESSED_MS: u64 = 15_000;
+
+/// Lets go the DXIL of translations not asked for lately ([`Code`]), with `VEXPORT_SHADER_CODE_LET_GO=1`. Called
+/// about once a second from the submitting thread (`crate::host`'s sweep): every [`CODE_SWEEP_MS`] the walk over
+/// every shader (19,000 and more in the world) runs on a thread of its own, one at a time, not in the submission.
+#[cfg(windows)]
+pub(crate) fn let_go_code(pressed: bool) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if !code_let_go() && !container_let_go() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + CODE_SWEEP_MS || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    if RUNNING.swap(true, Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("vexport-code-sweep".into()).spawn(move || {
+        let_go_code_now(pressed, crate::host::now_ms());
+        RUNNING.store(false, Relaxed);
+    });
+    if spawned.is_err() {
+        RUNNING.store(false, Relaxed);
+    }
+}
+
+/// How often [`let_go_code`] walks the shaders.
+#[cfg(windows)]
+const CODE_SWEEP_MS: u64 = 5_000;
+
+/// [`let_go_code`]'s walk at `now` (`crate::host::now_ms`): the bytes let go.
+#[cfg(windows)]
+fn let_go_code_now(pressed: bool, now: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = now.saturating_sub(if pressed { CODE_IDLE_PRESSED_MS } else { CODE_IDLE_MS });
+    // (The shaders first, then each one's code outside the table's lock: a pipeline being made asks for it.)
+    let shaders: Vec<Arc<Shader>> = {
+        let table = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(table) = table.as_ref() else {
+            return 0;
+        };
+        let mut all = Vec::with_capacity(table.len());
+        for shader in table.values() {
+            all.push(shader.clone());
+            all.extend(shader.masked_twins.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+        }
+        all
+    };
+    let mut freed = 0u64;
+    let code = code_let_go();
+    let containers = container_let_go();
+    for shader in &shaders {
+        if code && let Some(t) = shader.translation_made() {
+            let bytes = t.code.let_go(before) as u64;
+            if bytes > 0 {
+                freed += bytes;
+                CODE_COUNTS[0].fetch_add(1, Relaxed);
+            }
+        }
+        // (A twin shares its shader's container: the second asking lets go nothing.)
+        if containers && shader.mask.is_none() {
+            shader.container.let_go(before);
+        }
+    }
+    KEPT[3].fetch_sub(freed.min(KEPT[3].load(Relaxed)), Relaxed);
+    freed
+}
+
+/// For the memory line: translations' DXIL let go and taken again since the start.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn code_counts() -> [u64; 2] {
+    CODE_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[cfg(windows)]
 impl Shader {
     /// The translation, made on first use; a shader that does not
@@ -198,7 +562,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container, self.mask);
+                let done = translate(&self.container(), self.mask);
                 // `VEXPORT_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VEXPORT_SHADER_SAVE") {
@@ -210,14 +574,16 @@ impl Shader {
                         None => String::new(),
                     };
                     let stem = format!("{}.{}{masked}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container()[..]);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        if let Some(dxil) = t.code.held() {
+                            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &dxil[..]);
+                        }
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code.len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -253,6 +619,41 @@ impl Shader {
         self.translated.get()?.as_ref()
     }
 
+    /// The translation's DXIL (made with the translation on first use), held for as long as the caller keeps it.
+    /// Let go since it was last asked for ([`let_go_code`]): taken again from the shader cache (`crate::shader_cache`,
+    /// a file read and no translation; translated again only without the cache), the same bytes.
+    pub(crate) fn dxil(&self) -> Option<Arc<[u8]>> {
+        let t = self.translated()?;
+        t.code.used.store(crate::host::now_ms(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(dxil) = t.code.held() {
+            return Some(dxil);
+        }
+        let container = self.container();
+        let host = match self.mask {
+            Some(mask) => crate::shader_cache::host_shader_masked(&container, mask),
+            None => crate::shader_cache::host_shader(&container),
+        };
+        let dxil: Arc<[u8]> = match host {
+            Ok(host) if host.dxil.len() == t.code.len => host.dxil.into(),
+            Ok(host) => {
+                tracing::warn!(hash = %self.hash, was = t.code.len, now = host.dxil.len(), "a shader's DXIL taken again is not the length it was: not used");
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!(hash = %self.hash, error = %e, "a shader's DXIL let go could not be taken again");
+                return None;
+            }
+        };
+        let mut bytes = t.code.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(there) = bytes.as_ref() {
+            return Some(there.clone());
+        }
+        *bytes = Some(dxil.clone());
+        KEPT[3].fetch_add(t.code.len as u64, std::sync::atomic::Ordering::Relaxed);
+        CODE_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(dxil)
+    }
+
     /// This pixel shader as translated for draws under the console's sample mask, in the form
     /// `mask` (`vexport_shader::emit::with_pixel_mask`): another shader to pipelines and to the
     /// pipeline library, made once for each form.
@@ -264,6 +665,7 @@ impl Shader {
         let twin = Arc::new(Shader {
             stage: self.stage,
             hash: self.hash.clone(),
+            full: self.full,
             container: self.container.clone(),
             ambient: None,
             translated: OnceLock::new(),
@@ -277,7 +679,8 @@ impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<vexport_shader::NativeProgram>> {
         use vexport_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
+        let container = self.container();
+        let c = Container::parse(&container).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         vexport_shader::native_programs(part.data).ok()
     }
@@ -293,10 +696,11 @@ fn translate(container: &[u8], mask: Option<vexport_shader::emit::PixelMask>) ->
         Some(part) => vexport_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = match mask {
+    let mut host = match mask {
         Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
         None => crate::shader_cache::host_shader(container)?,
     };
+    let code = Code::new(std::mem::take(&mut host.dxil));
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         vexport_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -324,6 +728,7 @@ fn translate(container: &[u8], mask: Option<vexport_shader::emit::PixelMask>) ->
     }
     Ok(Translated {
         host,
+        code,
         threads,
         used,
         tables,
@@ -388,7 +793,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let container = shader.container();
+    let Ok(c) = Container::parse(&container) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -752,7 +1158,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len, hash = %shader.hash, "first bind");
     }
 }
 
@@ -802,7 +1208,10 @@ pub(crate) fn host_pipeline_masked<'a>(this: This, bound: &host::TargetFormats) 
             let before = p.shaders.iter().find(|s| matches!(s.stage, "vertex" | "mesh"));
             // (Not on this thread: a stage not translated yet leaves it for a later draw.)
             let position_row = match (ps, before) {
-                (Some(_), Some(before)) => vexport_shader::emit::position_row(&before.translation_made()?.host.dxil),
+                (Some(_), Some(before)) => {
+                    before.translation_made()?;
+                    vexport_shader::emit::position_row(&before.dxil()?)
+                }
                 _ => None,
             };
             p.masked
@@ -1230,6 +1639,7 @@ pub mod known;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
+mod gate;
 mod make;
 #[cfg(windows)]
 pub(crate) mod places;
@@ -1380,7 +1790,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container().to_vec()))
             .collect()
     }
 
@@ -1478,5 +1888,55 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod code_tests {
+    use super::Code;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn a_container_let_go_is_read_back_the_same() {
+        let bytes: Vec<u8> = (0..70_000u32).map(|i| (i * 7 + i / 255) as u8).collect();
+        let body = super::Body::new(&bytes);
+        let asked = crate::host::now_ms();
+        // Asked for since: kept.
+        assert_eq!(body.let_go(asked.saturating_sub(1_000)), 0);
+        assert!(body.bytes.lock().unwrap().is_some());
+        // Not asked for since: written out and let go, then read back the same.
+        assert_eq!(body.let_go(asked + 1_000), bytes.len());
+        assert!(body.bytes.lock().unwrap().is_none());
+        assert_eq!(&body.get("test")[..], &bytes[..]);
+        // Let go again: not written twice, and read back the same.
+        let at = *body.spilled.get().unwrap();
+        assert_eq!(body.let_go(crate::host::now_ms() + 1_000), bytes.len());
+        assert_eq!(*body.spilled.get().unwrap(), at);
+        assert_eq!(&body.get("test")[..], &bytes[..]);
+        // Another after it does not overwrite it.
+        let other = super::Body::new(&[9u8; 300]);
+        assert_eq!(other.let_go(crate::host::now_ms() + 1_000), 300);
+        assert_eq!(&other.get("other")[..], &[9u8; 300][..]);
+        assert_eq!(body.let_go(crate::host::now_ms() + 1_000), bytes.len());
+        assert_eq!(&body.get("test")[..], &bytes[..]);
+    }
+
+    #[test]
+    fn code_is_let_go_only_when_not_asked_for_lately() {
+        let code = Code::new(vec![1, 2, 3, 4]);
+        assert_eq!(code.len, 4);
+        assert_eq!(code.held().as_deref(), Some(&[1u8, 2, 3, 4][..]));
+        code.used.store(1_000, Relaxed);
+        // Asked for at 1,000: kept by a sweep that lets go what was last asked for before 1,000.
+        assert_eq!(code.let_go(1_000), 0);
+        assert!(code.held().is_some());
+        // A holder keeps its bytes when the code lets them go.
+        let holder = code.held().unwrap();
+        assert_eq!(code.let_go(1_001), 4);
+        assert!(code.held().is_none());
+        assert_eq!(&holder[..], &[1, 2, 3, 4]);
+        // Gone already: nothing more let go, and its length stays known for the bytes taken again.
+        assert_eq!(code.let_go(u64::MAX), 0);
+        assert_eq!(code.len, 4);
     }
 }

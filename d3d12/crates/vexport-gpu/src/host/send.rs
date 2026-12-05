@@ -74,9 +74,44 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Runs of whole words longer than pairs take, in one dispatch a copy
+/// (`crate::policy::Strategy::SendGather`): the runs' bytes lie in the
+/// submission's memory as for a copy command each, and at `at` a description
+/// of each piece of [`CHUNK_WORDS`] words or fewer (where it is in the memory,
+/// where it goes in the copy, how many words), a group a piece. The root
+/// signature is the scatter's, so the two share it in a list.
+const GATHER: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Part : register(b0) { uint at; uint count; };
+ByteAddressBuffer memory : register(t0);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (group.x >= count) return;
+    uint3 piece = memory.Load3(at + group.x * 12u);
+    uint whole = piece.z & ~3u;
+    [loop]
+    for (uint w = thread * 4u; w < whole; w += 256u) {
+        card.Store4(piece.y + w * 4u, memory.Load4(piece.x + w * 4u));
+    }
+    if (thread < piece.z - whole) {
+        uint w = whole + thread;
+        card.Store(piece.y + w * 4u, memory.Load(piece.x + w * 4u));
+    }
+}
+"#;
+
+/// The words of a piece of a gathered run: a group of 64 threads copies 16
+/// bytes each, four times.
+const CHUNK_WORDS: usize = 1024;
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// [`GATHER`], with [`Pass::root`]; `None` if it could not be made (the
+    /// runs then go as copies, as before).
+    gather: Option<ID3D12PipelineState>,
 }
 
 fn pass(host: &Host) -> Option<&'static Pass> {
@@ -87,9 +122,8 @@ fn pass(host: &Host) -> Option<&'static Pass> {
         // inside it.
         unsafe {
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
-            let pso: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            let make = |code: &[u8]| {
+                host.device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE {
                         pShaderBytecode: code.as_ptr().cast(),
@@ -97,12 +131,30 @@ fn pass(host: &Host) -> Option<&'static Pass> {
                     },
                     ..Default::default()
                 })
-                .ok()?;
+            };
+            let pso = make(&code).ok()?;
             name(&pso, || "vexport: changed words sent to the card".into());
-            Some(Pass { root, pso })
+            let gather = match compile(GATHER, windows::core::s!("main"), windows::core::s!("cs_5_1")).and_then(|code| make(&code)) {
+                Ok(gather) => {
+                    name(&gather, || "vexport: runs of words sent to the card, gathered".into());
+                    Some(gather)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "the gather of runs sent up could not be made: they go as copies (VEXPORT_SEND_GATHER)");
+                    None
+                }
+            };
+            Some(Pass { root, pso, gather })
         }
     })
     .as_ref()
+}
+
+/// Whether a run of `len` bytes at offset `at` of a copy goes in the copy's
+/// gather ([`GATHER`], `crate::policy::Strategy::SendGather`): whole words,
+/// longer than pairs take, at offsets a dword of the gather holds.
+fn gathered(at: usize, len: usize) -> bool {
+    at % 4 == 0 && len % 4 == 0 && len > SHORT && at + len <= u32::MAX as usize
 }
 
 /// Memory a submission's sends come from, mapped.
@@ -120,7 +172,71 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    kept_with(on_card(), crate::residency::pressured())
+}
+
+/// [`kept`]: 256 MB of the card's memory; 768 MB of the PC's, and 128 MB while the PC is short of memory
+/// (`crate::residency::pressured`). A submission sends 46 to 71 MB a frame in the city (sessions play-1201-162450
+/// and play-1201-171722), from memory of its own taken here and given back when it has run, so 128 MB kept is two
+/// frames' worth beside those in the air; the 17 buffers alive held 424 MB of the PC's memory while it had 57 to
+/// 300 MB free.
+fn kept_with(on_card: bool, pressured: bool) -> u64 {
+    match (on_card, pressured) {
+        (true, _) => 256 << 20,
+        (false, false) => 768 << 20,
+        (false, true) if spare_fit() => 192 << 20,
+        (false, true) => 128 << 20,
+    }
+}
+
+/// `VEXPORT_SEND_SPARE_FIT=1` (off by default): the memory a submission's bytes are taken to is made in steps of 16
+/// MiB, not doubles, and 192 MB of it is kept while the PC is short of memory, not 128. By doubles a 71 MB send took
+/// 128 MB, and 128 MB kept was one such buffer: with two submissions in the air the next missed, and its new buffer
+/// was waited for until the card had it (`host::resident`). In play-1203-230306 (Series X, under pressure 165 s of
+/// 448) that wait was the stall of 4 s at frame 16059, as at frames 1908 and 2610 of the two runs before.
+fn spare_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VEXPORT_SEND_SPARE_FIT").is_some_and(|v| v == "1"))
+}
+
+/// The size memory of [`memory`] is made in for `size` bytes: 8 MiB at least; by doubles, or with `fit` in steps of
+/// 16 MiB.
+fn sized(size: u64, fit: bool) -> u64 {
+    let size = size.max(8 << 20);
+    if fit { size.next_multiple_of(16 << 20) } else { size.next_power_of_two() }
+}
+
+/// Lets go of spare memory past [`kept`] (called once a second while the PC is short of memory: what was kept
+/// before the pressure began goes then, not only at the next give-back).
+pub(crate) fn trim_spare() {
+    let gone: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+            gone.push(spare.remove(0));
+        }
+        gone
+    };
+    // Released outside the lock.
+    drop(gone);
+}
+
+#[cfg(test)]
+mod kept_tests {
+    #[test]
+    fn less_is_kept_while_the_pc_is_short_of_memory() {
+        const M: u64 = 1 << 20;
+        assert_eq!(super::kept_with(false, false), 768 * M);
+        assert_eq!(super::kept_with(false, true), 128 * M);
+        assert_eq!(super::kept_with(true, false), 256 * M);
+        assert_eq!(super::kept_with(true, true), 256 * M);
+        // (Sizes: by doubles, or in steps of 16 MiB.)
+        assert_eq!(super::sized(71 * M, false), 128 * M);
+        assert_eq!(super::sized(71 * M, true), 80 * M);
+        assert_eq!(super::sized(1, false), 8 * M);
+        assert_eq!(super::sized(1, true), 16 * M);
+        assert_eq!(super::sized(32 * M, true), 32 * M);
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -145,7 +261,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = sized(size, spare_fit());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -175,10 +291,198 @@ pub(super) fn give_back(memory: Memory) {
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
-/// bytes), and its pairs (where in the memory, how many).
+/// bytes), and its pairs (where in the memory, how many); ranges gathered
+/// ([`GATHER`]: as the copied ones), and their pieces' descriptions (where in
+/// the memory, how many).
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
+    gathered: Vec<(usize, u64, usize)>,
+    chunks: (u64, u32),
+}
+
+impl Copy {
+    /// Whether it is written by a dispatch (pairs or gathered pieces).
+    fn stored(&self) -> bool {
+        self.pairs.1 > 0 || self.chunks.1 > 0
+    }
+}
+
+/// Where a take's bytes go in its memory, for copies with these changed
+/// ranges (in order, apart): each copy's runs that are not pairs, as copies
+/// or (with `gather`, those [`gathered`] says) gathered, 16-byte aligned;
+/// then its pairs, then its gathered pieces' descriptions. With the bytes
+/// it all takes.
+fn lay_out<'a>(ranges: impl Iterator<Item = &'a [(usize, usize)]>, gather: bool) -> (Vec<Copy>, u64) {
+    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let mut at = 0u64;
+    let mut copies = Vec::new();
+    for ranges in ranges {
+        let mut copy = Copy::default();
+        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+            if gather && gathered(a, b - a) {
+                copy.gathered.push((a, at, b - a));
+            } else {
+                copy.runs.push((a, at, b - a));
+            }
+            at += ((b - a) as u64).next_multiple_of(16);
+        }
+        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        copy.pairs = (at, words as u32);
+        at += (words as u64 * 8).next_multiple_of(16);
+        let chunks: usize = copy.gathered.iter().map(|g| (g.2 / 4).div_ceil(CHUNK_WORDS)).sum();
+        copy.chunks = (at, chunks as u32);
+        at += (chunks as u64 * 12).next_multiple_of(16);
+        copies.push(copy);
+    }
+    (copies, at)
+}
+
+/// The descriptions of a copy's gathered pieces ([`GATHER`]): where each is in
+/// the memory, where it goes in the copy, its words.
+fn chunks_of(copy: &Copy) -> impl Iterator<Item = [u32; 3]> + '_ {
+    copy.gathered.iter().flat_map(|&(a, from, n)| {
+        let words = n / 4;
+        (0..words.div_ceil(CHUNK_WORDS)).map(move |k| {
+            let w = k * CHUNK_WORDS;
+            [(from + (w * 4) as u64) as u32, (a + w * 4) as u32, (words - w).min(CHUNK_WORDS) as u32]
+        })
+    })
+}
+
+/// Diagnostics, since the last frame-rate line: where the submitting thread's
+/// time "for copies in the card's memory" goes (the split line's part: around
+/// and in `Host::card_before`), in nanoseconds, and what the lists it makes
+/// hold ([`at`] names the places). Counted with the feature only.
+static SPLIT: [std::sync::atomic::AtomicU64; at::N] = [const { std::sync::atomic::AtomicU64::new(0) }; at::N];
+
+/// The places of [`SPLIT`].
+pub(super) mod at {
+    /// Nanoseconds: settling the flights for room in the compare's results
+    /// (`Host::card_results_low`), declaring the shader writes, waiting for
+    /// the queue's order (with the relay), taking what changed
+    /// (`crate::shadow::card_dirty`), waiting for the compare's lists, making
+    /// hashes of copies declared the first time, taking the bytes
+    /// ([`super::take`]), resetting the send list, recording the sends,
+    /// recording the hash passes, waiting for the take's copies beside,
+    /// closing and sending the list, the compare's plan and list, the placed
+    /// copies behind.
+    pub(crate) const LOW: usize = 0;
+    pub(crate) const DECLARE: usize = 1;
+    pub(crate) const ORDER: usize = 2;
+    pub(crate) const DIRTY: usize = 3;
+    pub(crate) const WORK: usize = 4;
+    pub(crate) const PREP: usize = 5;
+    pub(crate) const TAKE: usize = 6;
+    pub(crate) const RESET: usize = 7;
+    pub(crate) const SENDS: usize = 8;
+    pub(crate) const REHASH: usize = 9;
+    pub(crate) const SETTLE: usize = 10;
+    pub(crate) const EXECUTE: usize = 11;
+    pub(crate) const COMPARE: usize = 12;
+    pub(crate) const PLACED: usize = 13;
+    /// The places of times are those below this.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) const TIMES: usize = 14;
+    /// Counts: plans made, send lists sent, copies sent to, their ranges,
+    /// copy commands, barriers (each transition), scatter dispatches, gather
+    /// dispatches, runs gathered, hash dispatches, compare dispatches.
+    pub(crate) const PLANS: usize = 14;
+    pub(crate) const LISTS: usize = 15;
+    pub(crate) const COPIES: usize = 16;
+    pub(crate) const RANGES: usize = 17;
+    pub(crate) const COPY_CALLS: usize = 18;
+    pub(crate) const BARRIERS: usize = 19;
+    pub(crate) const SCATTERS: usize = 20;
+    pub(crate) const GATHERS: usize = 21;
+    pub(crate) const GATHERED: usize = 22;
+    pub(crate) const REHASHES: usize = 23;
+    pub(crate) const COMPARES: usize = 24;
+    pub(crate) const N: usize = 25;
+}
+
+/// Adds `n` at `place` of [`SPLIT`] (diagnostics builds).
+pub(super) fn count(place: usize, n: u64) {
+    if cfg!(feature = "diagnostics") {
+        SPLIT[place].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Times the parts of [`SPLIT`] one after the other (diagnostics builds;
+/// nothing without).
+pub(super) struct Clock(#[cfg(feature = "diagnostics")] std::cell::Cell<std::time::Instant>);
+
+impl Clock {
+    pub(super) fn start() -> Clock {
+        Clock(
+            #[cfg(feature = "diagnostics")]
+            std::cell::Cell::new(std::time::Instant::now()),
+        )
+    }
+
+    /// What came since the last lap (or the start) was `place`.
+    pub(super) fn lap(&self, place: usize) {
+        #[cfg(feature = "diagnostics")]
+        {
+            let now = std::time::Instant::now();
+            SPLIT[place].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = place;
+    }
+}
+
+/// [`SPLIT`], taken, as the end of the line of our passes over copies in the
+/// card's memory (`frames` since the last).
+#[cfg(feature = "diagnostics")]
+pub(super) fn split_text(frames: f64) -> String {
+    let n: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    split_text_of(&n)
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+fn split_text_of(n: &[f64]) -> String {
+    let ms = |i: usize| n[i] / 1e6;
+    let commands = n[at::COPY_CALLS] + n[at::BARRIERS] + n[at::SCATTERS] + n[at::GATHERS] + n[at::REHASHES];
+    let per_command = if commands > 0.0 { (n[at::SENDS] + n[at::REHASH]) / 1e3 / commands } else { 0.0 };
+    format!(
+        "; the submitting thread for them per frame: {:.2} ms in all, {:.2} settling for room in the compare's results, {:.2} \
+         declaring shader writes, {:.2} waiting for the queue's order, {:.2} taking what changed, {:.2} waiting for the \
+         compare's lists, {:.2} hashes of copies declared the first time, {:.2} taking the bytes, {:.2} resetting the send \
+         list, {:.2} recording the sends, {:.2} recording the hash passes, {:.2} waiting for the take's copies beside, \
+         {:.2} closing and sending the list, {:.2} the compare after the lists, {:.2} placed copies; in {:.1} plans and \
+         {:.1} send lists: {:.0} copies' {:.0} ranges, {:.0} copy commands, {:.0} barriers, {:.0} scatter and {:.0} gather \
+         dispatches ({:.0} runs gathered, VEXPORT_SEND_GATHER), {:.0} hash and {:.0} compare dispatches; {:.2} us \
+         recording a send or hash command",
+        (0..at::TIMES).map(ms).sum::<f64>(),
+        ms(at::LOW),
+        ms(at::DECLARE),
+        ms(at::ORDER),
+        ms(at::DIRTY),
+        ms(at::WORK),
+        ms(at::PREP),
+        ms(at::TAKE),
+        ms(at::RESET),
+        ms(at::SENDS),
+        ms(at::REHASH),
+        ms(at::SETTLE),
+        ms(at::EXECUTE),
+        ms(at::COMPARE),
+        ms(at::PLACED),
+        n[at::PLANS],
+        n[at::LISTS],
+        n[at::COPIES],
+        n[at::RANGES],
+        n[at::COPY_CALLS],
+        n[at::BARRIERS],
+        n[at::SCATTERS],
+        n[at::GATHERS],
+        n[at::GATHERED],
+        n[at::REHASHES],
+        n[at::COMPARES],
+        per_command,
+    )
 }
 
 /// Whether the long copies of [`take`] run on the kept threads while the
@@ -257,22 +561,24 @@ const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    let sides: Vec<(usize, &[(usize, usize)])> =
+        dirty.iter().map(|(shadow, ranges)| (shadow.card_data() as usize, ranges.as_slice())).collect();
+    take_from(host, &sides, crate::policy::on(crate::policy::Strategy::SendGather))
+}
+
+/// [`take`] of copies whose CPU sides are at these addresses, with these
+/// changed ranges; with `gather`, runs of whole words go in a dispatch a copy
+/// ([`GATHER`]) if it could be made.
+pub(super) fn take_from(host: &Host, sides: &[(usize, &[(usize, usize)])], gather: bool) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
+    let gather = gather && pass(host)?.gather.is_some();
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
-    let mut at = 0u64;
-    let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+    let (mut copies, mut at) = lay_out(sides.iter().map(|s| s.1), gather);
+    if gather && at > u64::from(u32::MAX) {
+        // (The gather's places are dwords.)
+        (copies, at) = lay_out(sides.iter().map(|s| s.1), false);
     }
     if at == 0 {
         return None;
@@ -280,9 +586,17 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+    for (&(from, ranges), copy) in sides.iter().zip(&copies) {
+        moves.extend(copy.runs.iter().chain(&copy.gathered).map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        let mut to = (memory.data + copy.chunks.0 as usize) as *mut [u32; 3];
+        for chunk in chunks_of(copy) {
+            // SAFETY: inside the memory, which has room for every piece's
+            // description, at the copy's place for them.
+            unsafe {
+                to.write_unaligned(chunk);
+                to = to.add(1);
+            }
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
@@ -371,52 +685,101 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
+        let targets: Vec<(&ID3D12Resource, bool, bool)> = dirty
+            .iter()
+            .zip(&self.copies)
+            .map(|((shadow, _), copy)| {
+                let sent = !copy.runs.is_empty() || copy.stored();
+                let hashed = sent && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+                (&shadow.buffer, looked(shadow), hashed)
+            })
+            .collect();
+        // SAFETY: the caller's.
+        unsafe { self.record_into(host, list, &targets) };
+    }
+
+    /// [`Own::record`] into the card sides `targets` (one for each copy of the
+    /// take, in its order): each with whether it is in `COPY_DEST` (else in
+    /// the common state) and whether it is left readable by compute shaders.
+    /// Counts what it records ([`count`]).
+    ///
+    /// # Safety
+    /// As [`Own::record`]; the buffers are live and hold the copies' ranges.
+    pub(super) unsafe fn record_into(&self, host: &Host, list: &ID3D12GraphicsCommandList, targets: &[(&ID3D12Resource, bool, bool)]) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        let mut calls = 0u64;
+        for (&(buffer, looked, hashed), copy) in targets.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(buffer, a as u64, &self.memory.buffer, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            calls += copy.runs.len() as u64;
+            let mut state = (looked || !copy.runs.is_empty()).then_some(dest);
+            if copy.stored() {
                 if let Some(was) = state {
-                    first.push(transition(&shadow.buffer, was, write));
+                    first.push(transition(buffer, was, write));
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && (!copy.runs.is_empty() || copy.stored())
             {
-                last.push(transition(&shadow.buffer, was, read));
+                last.push(transition(buffer, was, read));
             }
         }
+        count(at::COPY_CALLS, calls);
+        count(at::BARRIERS, (first.len() + last.len()) as u64);
         // SAFETY: the caller's; live objects.
         unsafe {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
             if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+                && self.copies.iter().any(Copy::stored)
             {
                 list.SetComputeRootSignature(&pass.root);
-                list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
-                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
-                        done += n;
+                // Each word of a run is the pairs' or a gathered piece's, never both: no copy needs a barrier between
+                // the two.
+                if self.copies.iter().any(|c| c.pairs.1 > 0) {
+                    list.SetPipelineState(&pass.pso);
+                    for (&(buffer, ..), copy) in targets.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                        list.SetComputeRootUnorderedAccessView(2, buffer.GetGPUVirtualAddress());
+                        const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                        let (at, words) = copy.pairs;
+                        let mut done = 0;
+                        while done < words {
+                            let n = (words - done).min(MOST);
+                            let constants = [at as u32 + done * 8, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n.div_ceil(64), 1, 1);
+                            count(at::SCATTERS, 1);
+                            done += n;
+                        }
+                    }
+                }
+                if let Some(gather) = &pass.gather
+                    && self.copies.iter().any(|c| c.chunks.1 > 0)
+                {
+                    list.SetPipelineState(gather);
+                    for (&(buffer, ..), copy) in targets.iter().zip(&self.copies).filter(|(_, c)| c.chunks.1 > 0) {
+                        list.SetComputeRootUnorderedAccessView(2, buffer.GetGPUVirtualAddress());
+                        const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                        let (at, chunks) = copy.chunks;
+                        let mut done = 0;
+                        while done < chunks {
+                            let n = (chunks - done).min(MOST);
+                            let constants = [at as u32 + done * 12, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n, 1, 1);
+                            count(at::GATHERS, 1);
+                            done += n;
+                        }
+                        count(at::GATHERED, copy.gathered.len() as u64);
                     }
                 }
             }
@@ -433,3 +796,6 @@ impl Own {
         self.memory
     }
 }
+
+#[cfg(test)]
+mod tests;

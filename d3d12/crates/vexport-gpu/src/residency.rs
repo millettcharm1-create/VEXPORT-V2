@@ -1,6 +1,12 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// A PC game's budget under pressure (`VEXPORT_PC_BUDGET`), and the memory line's rates by kind.
+pub(crate) mod budget;
+/// Letting go of host copies title memory makes again, oldest first, while the PC is short
+/// (`VEXPORT_DROP_REBUILDABLE`).
+pub(crate) mod drop;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const MIB: u64 = 1 << 20;
@@ -129,7 +135,7 @@ pub(crate) fn line() {
         "memory, the PC's (residency), since the start: {} looks a second apart, {} under pressure ({} of them with more than 4 GiB left to commit: \
          by physical memory alone), {} with less than 1.5 GiB left to commit; the least seen: {} MB of physical memory free, {} MB left to commit; \
          texture passes asked for {}, refused {} after a failed allocation and {} for the reserve; new staging buffers ahead asked for {}, refused {} \
-         and {}; allocations failed for want of memory {}; commit critical in {} of {} questions; now {} (VEXPORT_COMMIT_FLOOR: {})",
+         and {}; allocations failed for want of memory {}; commit critical in {} of {} questions; now {} (VEXPORT_COMMIT_FLOOR: {}); {}; {}",
         n[SAID_LOOKS],
         n[SAID_PRESSURED],
         n[SAID_PRESSURED_PHYSICAL],
@@ -147,6 +153,8 @@ pub(crate) fn line() {
         n[SAID_CRITICAL_ASKED],
         if pressured() { "under pressure" } else { "not under pressure" },
         crate::resource::commit_floor_note(),
+        budget::line_part(),
+        drop::line_part(),
     );
 }
 
@@ -178,10 +186,28 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_at(was, physical, commit, pressure_free())
+}
+
+/// The free physical memory at which the PC counts as short: 3 GiB (`VEXPORT_PRESSURE_FREE_GB`, 1..16), and it
+/// counts as short until 2 GiB more are free. On a 32 GB PC driving (play-1204-002226) the slow frames began at
+/// 5.4 GB free, page faults at 9 000 to 13 000 a slow frame, while the trims of being short began only at 3 GiB.
+fn pressure_free() -> u64 {
+    static FREE: OnceLock<u64> = OnceLock::new();
+    *FREE.get_or_init(|| {
+        std::env::var("VEXPORT_PRESSURE_FREE_GB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(3, |gb| gb.clamp(1, 16))
+            * GIB
+    })
+}
+
+fn next_pressure_at(was: bool, physical: u64, commit: u64, free: u64) -> bool {
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < free + 2 * GIB || commit < 6 * GIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= free || commit <= 4 * GIB
     }
 }
 
@@ -291,6 +317,18 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    /// `VEXPORT_PRESSURE_FREE_GB=6`: short at 6 GiB free, and until 8 are free.
+    #[test]
+    fn a_higher_free_line_enters_sooner_and_leaves_2_gib_above() {
+        let free = 6 * GIB;
+        assert!(!next_pressure_at(false, 7 * GIB, 16 * GIB, free));
+        assert!(next_pressure_at(false, 6 * GIB, 16 * GIB, free));
+        assert!(next_pressure_at(true, 7 * GIB, 16 * GIB, free));
+        assert!(!next_pressure_at(true, 8 * GIB, 16 * GIB, free));
+        // The default line is the one before.
+        assert_eq!(next_pressure_at(false, 3 * GIB, 16 * GIB, 3 * GIB), next_pressure(false, 3 * GIB, 16 * GIB));
     }
 
     #[test]

@@ -42,13 +42,18 @@ const MAPPED: usize = 1;
 const SHARED: usize = 2;
 const INSIDE: usize = 3;
 const NONE: usize = 4;
+/// Memory of the PC's kind (an upload heap, or a CUSTOM L0 write-combine one) that the driver put in the card's
+/// memory behind the BAR: NVIDIA does so for the first ~1.75 GB of them in a process (research 1.7), counted in the
+/// card's budget. Told by how fast the CPU reads it (`crate::wcwhere`), for buffers of 64 KiB and more when made.
+const SHARED_ON_CARD: usize = 5;
 
-const LIES: [&str; 5] = [
+const LIES: [&str; 6] = [
     "the card's own",
     "the card's that the CPU maps",
     "the PC's shared with the card",
     "inside blocks or title memory (no memory of their own)",
     "made without memory",
+    "the PC's kind that the driver put in the card (upload memory read at card speed through the BAR)",
 ];
 
 /// What one line of the source made of one kind in one place: alive now
@@ -171,6 +176,48 @@ fn lies_in(heap: &D3D12_HEAP_PROPERTIES) -> usize {
     }
 }
 
+/// Whether a heap of these properties is the PC's write-combined kind the driver may put in the card: UPLOAD, or
+/// CUSTOM L0 write-combine (READBACK and write-back L0 stay in the PC's memory, research 1.7).
+fn write_combined_pc_kind(heap: &D3D12_HEAP_PROPERTIES) -> bool {
+    heap.Type == D3D12_HEAP_TYPE_UPLOAD
+        || heap.Type == D3D12_HEAP_TYPE_CUSTOM
+            && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0
+            && heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+}
+
+/// Whether a buffer of the PC's write-combined kind lies in the card ([`SHARED_ON_CARD`]): one 4 KiB read through
+/// a mapping of its middle, timed (`crate::wcwhere`). Buffers under 64 KiB, and anything that cannot be mapped, are
+/// taken as the PC's. Costs ~0.1 ms a buffer, when it is made.
+/// Whether new upload buffers are probed for where they lie ([`on_card`]): `VEXPORT_CENSUS_WHERE=1`, off by default.
+/// A probe reads a page of the card's memory through the BAR (70 to 180 µs) on the thread that makes the buffer,
+/// which may be the one submitting the frame; without it such buffers are counted as the PC's kind.
+fn where_probed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VEXPORT_CENSUS_WHERE"))
+}
+
+fn on_card(resource: &ID3D12Resource) -> bool {
+    // SAFETY: plain queries and a map of a buffer of a CPU-visible heap; the mapping is given back at once and
+    // nothing is written.
+    unsafe {
+        let desc = resource.GetDesc();
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width < 64 << 10 {
+            return false;
+        }
+        let mut at = std::ptr::null_mut();
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        if resource.Map(0, Some(&empty), Some(&mut at)).is_err() || at.is_null() {
+            return false;
+        }
+        let page = (at as usize + (desc.Width as usize / 2)) & !(crate::wcwhere::PROBE - 1);
+        let page = page.max(at as usize);
+        let fits = page + crate::wcwhere::PROBE <= at as usize + desc.Width as usize;
+        let card = fits && crate::wcwhere::read_ns(page).is_some_and(crate::wcwhere::on_card);
+        resource.Unmap(0, Some(&empty));
+        card
+    }
+}
+
 /// The bytes the device says `resource` takes: its description's allocation
 /// (whole 64 KiB for a buffer), or a buffer's width if the device does not
 /// say.
@@ -208,7 +255,10 @@ pub(crate) fn made_at(resource: &ID3D12Resource, what: &'static str, at: &'stati
     let mut heap = D3D12_HEAP_PROPERTIES::default();
     // SAFETY: a plain query on a live resource; a reserved one has no heap
     // and says so.
-    let lies = if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_ok() { lies_in(&heap) } else { NONE };
+    let mut lies = if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_ok() { lies_in(&heap) } else { NONE };
+    if lies == SHARED && where_probed() && write_combined_pc_kind(&heap) && on_card(resource) {
+        lies = SHARED_ON_CARD;
+    }
     let bytes = if lies == NONE { 0 } else { allocation(resource) };
     count(&object, tally(what, at, lies), bytes);
 }
@@ -331,6 +381,18 @@ fn lines(stands: &[Stand]) -> [String; 2] {
         if shown.is_empty() { "nothing yet".to_owned() } else { shown.join("; ") },
     );
     [first, second]
+}
+
+/// The bytes alive now by where they lie: the card's own, the card's the CPU maps, the PC's shared with the card,
+/// inside blocks or title memory, made without memory, the PC's kind the driver put in the card (the order of
+/// [`LIES`]). For the estimate of what the
+/// driver holds (`crate::copystat`).
+pub(crate) fn alive_by_place() -> [u64; 6] {
+    let mut by = [0u64; 6];
+    for s in stands() {
+        by[s.3] += s.4[1];
+    }
+    by
 }
 
 /// Logs the two lines, with the memory lines.

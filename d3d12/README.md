@@ -517,7 +517,7 @@ What to expect:
   memory. Use 720p or lower on Series S.
 - Series S cannot go above 1080p: its output is 1080p, and the script says so
   and stops if asked for more.
-- **16 GB PCs: turned on for you, best with resizable BAR enabled.**
+- **16 GB PCs: turned on for you, best with resizable BAR enabled.** The switches for card memory the CPU maps (resizable BAR) and for reading title memory in place are listed in `docs/unified_memory.md` (the audit section).
   On the tested 16 GB PC with an RTX 3060, shared GPU memory approached its
   limit about a minute into the world (`0x8007000E`, then a driver fault).
   The 3072 MiB cap from [PR #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6)

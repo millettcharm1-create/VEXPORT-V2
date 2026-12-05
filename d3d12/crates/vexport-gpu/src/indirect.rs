@@ -1266,6 +1266,193 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// The compare at 4 KiB (`crate::host::card_compare_source` with SHIFT
+    /// 12, `crate::policy::Strategy::CardCompare4K`) beside the one at 64
+    /// KiB, on the software adapter and on the first adapter if it is a card:
+    /// bytes changed in two pages flag those two pages and no other, where the
+    /// compare at 64 KiB flags their two pieces whole; each page's result
+    /// holds the hash `host::torn` makes of the page's bytes (what the fetch
+    /// check hashes); and a copy that does not start on a page is cut where
+    /// title memory's pages are (its skew).
+    #[test]
+    fn card_compare_flags_only_the_changed_4_kib_pages() {
+        for software in [true, false] {
+            let Some(mut gpu) = WarpHarness::on(software) else {
+                continue;
+            };
+            compare_at_both_grains(&mut gpu);
+            println!("the compare at both grains held on the {} adapter", if software { "software" } else { "first" });
+        }
+    }
+
+    fn compare_at_both_grains(gpu: &mut WarpHarness) {
+        use crate::shadow::{FINE_SHIFT, PIECE_SHIFT};
+        let coarse = compile_cs(&gpu.device, &crate::host::card_compare_source(PIECE_SHIFT)).expect("the compare at 64 KiB");
+        let fine = compile_cs(&gpu.device, &crate::host::card_compare_source(FINE_SHIFT)).expect("the compare at 4 KiB");
+        const PIECE: usize = 64 << 10;
+        const PAGE: usize = 4 << 10;
+        let size = 3 * PIECE;
+        let (_now, now_ptr, now_gpu) = gpu.shared_buffer(size as u64);
+        let (_coarse_hashes, _, coarse_hashes) = gpu.shared_buffer(16 * 4);
+        let (_fine_hashes, _, fine_hashes) = gpu.shared_buffer(16 * 64);
+        let (_differs, differs_ptr, differs_gpu) = gpu.shared_buffer(4 * 64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 131 + i / 509) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        // One pass of `pso` over `pieces` pieces of a copy that starts
+        // `skew` bytes into its first; what it left in `differs` (7s where
+        // it stored nothing).
+        let run = |gpu: &mut WarpHarness, pso: &Clamp, hashes: u64, pieces: u32, skew: u32, mode: u32| -> Vec<u32> {
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                for piece in 0..pieces as usize {
+                    differs_ptr.cast::<u32>().add(piece).write_volatile(7);
+                }
+                gpu.list.SetComputeRootSignature(&pso.root);
+                gpu.list.SetPipelineState(&pso.pso);
+                let constants = [0u32, skew, size as u32, pieces, 0, mode];
+                gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                gpu.list.SetComputeRootShaderResourceView(1, now_gpu);
+                gpu.list.SetComputeRootUnorderedAccessView(2, hashes);
+                gpu.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                gpu.list.Dispatch(pieces, 1, 1);
+            }
+            gpu.submit_and_wait();
+            // SAFETY: as above.
+            (0..pieces as usize).map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() }).collect()
+        };
+        let flagged = |found: &[u32]| -> Vec<usize> { found.iter().enumerate().filter(|(_, d)| *d & 1 != 0).map(|(i, _)| i).collect() };
+        // SAFETY (each): inside the mapping.
+        let set = |at: usize, value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
+        // The bytes of page `page` of a copy `skew` bytes into its first, as the shader cuts it.
+        let page_bytes = |page: usize, skew: usize| {
+            let lo = (page * PAGE).saturating_sub(skew);
+            let hi = ((page + 1) * PAGE - skew).min(size);
+            // SAFETY: inside the mapping, which the card has read.
+            unsafe { std::slice::from_raw_parts(now_ptr.add(lo).cast_const(), hi - lo) }
+        };
+
+        // Stored at both grains; nothing flagged.
+        assert_eq!(run(gpu, &coarse, coarse_hashes, 3, 0, 0), [7, 7, 7]);
+        assert!(run(gpu, &fine, fine_hashes, 48, 0, 0).iter().all(|&d| d == 7));
+        assert_eq!(flagged(&run(gpu, &coarse, coarse_hashes, 3, 0, 1)), Vec::<usize>::new());
+        assert_eq!(flagged(&run(gpu, &fine, fine_hashes, 48, 0, 1)), Vec::<usize>::new());
+        // A byte in page 17 (piece 1) and the last byte of page 40 (piece 2).
+        let changed = [17 * PAGE + 100, 41 * PAGE - 1];
+        for at in changed {
+            set(at, content[at] ^ 0x5a);
+        }
+        assert_eq!(flagged(&run(gpu, &coarse, coarse_hashes, 3, 0, 1)), [1, 2], "64 KiB: both pieces whole");
+        let found = run(gpu, &fine, fine_hashes, 48, 0, 1);
+        assert_eq!(flagged(&found), [17, 40], "4 KiB: those two pages only");
+        // Above each page's flag, the hash the fetch check makes of it.
+        for (page, d) in found.iter().enumerate() {
+            assert_eq!(d >> 1, crate::host::piece_hash(page_bytes(page, 0)), "page {page}");
+        }
+        // Mode 1 keeps the hashes: flagged again; changed back, nothing.
+        assert_eq!(flagged(&run(gpu, &fine, fine_hashes, 48, 0, 1)), [17, 40]);
+        for at in changed {
+            set(at, content[at]);
+        }
+        assert_eq!(flagged(&run(gpu, &fine, fine_hashes, 48, 0, 1)), Vec::<usize>::new());
+        assert_eq!(flagged(&run(gpu, &coarse, coarse_hashes, 3, 0, 1)), Vec::<usize>::new());
+        // Mode 2 stores what it made: a change is flagged once.
+        set(5 * PAGE, content[5 * PAGE] ^ 1);
+        assert_eq!(flagged(&run(gpu, &fine, fine_hashes, 48, 0, 2)), [5]);
+        assert_eq!(flagged(&run(gpu, &fine, fine_hashes, 48, 0, 2)), Vec::<usize>::new());
+        set(5 * PAGE, content[5 * PAGE]);
+
+        // A copy 0x340 bytes into a page of title memory: 49 pages, the
+        // first and the last cut short; a byte flags the page of title
+        // memory it lies in.
+        let skew = 0x340;
+        assert!(run(gpu, &fine, fine_hashes, 49, skew as u32, 0).iter().all(|&d| d == 7));
+        assert_eq!(flagged(&run(gpu, &fine, fine_hashes, 49, skew as u32, 1)), Vec::<usize>::new());
+        // The first byte of title page 9, the last of title page 8 and of page 0.
+        let changed = [9 * PAGE - skew, 9 * PAGE - skew - 1, PAGE - skew - 1];
+        for at in changed {
+            set(at, content[at] ^ 0x80);
+        }
+        let found = run(gpu, &fine, fine_hashes, 49, skew as u32, 1);
+        assert_eq!(flagged(&found), [0, 8, 9]);
+        for page in [0, 8, 9, 48] {
+            assert_eq!(found[page] >> 1, crate::host::piece_hash(page_bytes(page, skew)), "skewed page {page}");
+        }
+        for at in changed {
+            set(at, content[at]);
+        }
+        assert_eq!(flagged(&run(gpu, &fine, fine_hashes, 49, skew as u32, 1)), Vec::<usize>::new());
+    }
+
+    /// The compare at the edges of a copy, at both grains, on the software
+    /// adapter and on the first adapter if it is a card: pieces past the end
+    /// (nothing of them hashed), the last piece cut short (to 16 bytes, or
+    /// one 16-byte step short of whole), a copy that starts 16 bytes or all
+    /// but 16 bytes into its first piece, and a pass that starts far into the
+    /// copy. Each piece's result holds the hash `host::torn` makes of what
+    /// the shader cuts of it, and the pass ends at once.
+    #[test]
+    fn card_compare_edges_stay_in_their_pieces() {
+        for software in [true, false] {
+            let Some(mut gpu) = WarpHarness::on(software) else {
+                continue;
+            };
+            compare_edges(&mut gpu);
+        }
+    }
+
+    fn compare_edges(gpu: &mut WarpHarness) {
+        use crate::shadow::{FINE_SHIFT, PIECE_SHIFT};
+        const ROOM: usize = 6 << 16;
+        let (_now, now_ptr, now_gpu) = gpu.shared_buffer(ROOM as u64);
+        let content: Vec<u8> = (0..ROOM).map(|i| (i * 151 + i / 4099) as u8).collect();
+        // SAFETY: the mapping holds `ROOM` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, ROOM) };
+        let (_hashes, _, hashes_gpu) = gpu.shared_buffer(16 * 2048);
+        let (_differs, differs_ptr, differs_gpu) = gpu.shared_buffer(4 * 2048);
+        for shift in [PIECE_SHIFT, FINE_SHIFT] {
+            let grain = 1u32 << shift;
+            let pso = compile_cs(&gpu.device, &crate::host::card_compare_source(shift)).expect("the compare");
+            // (skew, size, first, pieces): pieces past the end included.
+            let cases = [
+                (0u32, 5 * 65536u32, 0u32, 5 * 65536 / grain + 3),
+                (grain - 16, 5 * 65536 - grain + 16, 0, 5 * 65536 / grain + 2),
+                (16, 5 * 65536 - 16, 0, 5 * 65536 / grain + 2),
+                (0x340, 300_000, 300_000 / grain - 1, 4),
+                (grain / 2, 16, 0, 3),
+            ];
+            for (skew, size, first, pieces) in cases {
+                let t = std::time::Instant::now();
+                // SAFETY: our open list, live buffers, the compare's own root
+                // signature; what the pass reads and writes lies in the mappings.
+                unsafe {
+                    gpu.list.SetComputeRootSignature(&pso.root);
+                    gpu.list.SetPipelineState(&pso.pso);
+                    let constants = [first, skew, size, pieces, 0, 1];
+                    gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    gpu.list.SetComputeRootShaderResourceView(1, now_gpu);
+                    gpu.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                    gpu.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                    gpu.list.Dispatch(pieces, 1, 1);
+                }
+                gpu.submit_and_wait();
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                assert!(ms < 1000.0, "shift {shift} skew {skew:#x} size {size:#x}: {ms:.0} ms");
+                for i in 0..pieces {
+                    let piece = first + i;
+                    // As `CARD_COMPARE` cuts it.
+                    let lo = (piece << shift).saturating_sub(skew) & !15;
+                    let hi = ((((piece + 1) << shift) - skew).min(size) + 15) & !15;
+                    let bytes = if hi > lo { &content[lo as usize..hi as usize] } else { &[][..] };
+                    // SAFETY: inside the mapping, which the card has written.
+                    let d = unsafe { differs_ptr.cast::<u32>().add(i as usize).read_volatile() };
+                    assert_eq!(d >> 1, crate::host::piece_hash(bytes), "shift {shift} skew {skew:#x} size {size:#x} piece {piece}");
+                }
+            }
+        }
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `VEXPORT_BENCH_CS=<file>` times another
@@ -1318,6 +1505,201 @@ void main() {
             }
             let mb = f64::from(rounds * passes * pieces) / 16.0;
             println!("{rounds} rounds of {passes} passes of {pieces} pieces: {best:.2} ms ({mb:.0} MB, {:.0} GB/s)", mb / best / 1.024);
+        }
+    }
+
+    /// The compare at the scale of the world just loaded, on the first adapter
+    /// if it is a card (ignored: slow to set up, and a measurement): copies of
+    /// some 2.2 GB in all (`VEXPORT_SCALE_MB` sets the largest, 1,000 MB by
+    /// default), each starting inside a page of title memory and none a
+    /// multiple of either grain, hashed whole and compared (modes 0, 1, 2) at
+    /// 64 KiB and at 4 KiB, as `Host::card_before` records them
+    /// (`crate::host::card_pass`); the compare of the last pieces of the
+    /// largest copy alone (a large `first`); many small passes, as the
+    /// rehash after sends and the compare of declared ranges have them; and
+    /// the fetch of 1 GB as 4 KiB and as 64 KiB pieces. Each pass is timed
+    /// with a wait for the card around it, and is to end well inside the
+    /// system's 2 s for a submission. At 4 KiB, bytes changed in a page far
+    /// into a copy, in its last (partial) page and in the first page of
+    /// another flag those pages and no other.
+    ///
+    /// On an RTX 5070 Ti (2026-12-01): 2,291 MB hashed whole in 3.2 ms at 64
+    /// KiB (36,670 pieces) and 2.9 ms at 4 KiB (586,685 pages); compared in 3.1
+    /// and 16.5 ms (the 4 KiB results are 586,685 dwords written one by one to
+    /// the PC's memory); the last 3,000 pieces 0.3 and 0.2 ms; 4,000 small
+    /// passes 2.8 and 0.3-1.1 ms; 1 GB fetched as 16,000 pieces of 64 KiB in 37
+    /// ms and as 256,003 of 4 KiB in 43 ms. Nothing near the 2 s of a hang.
+    #[test]
+    #[ignore]
+    fn card_compare_at_game_scale() {
+        use crate::shadow::{CardSpan, FINE_SHIFT, PIECE_SHIFT};
+        let Some(mut gpu) = WarpHarness::on(false) else {
+            println!("no card: nothing measured");
+            return;
+        };
+        let scale: u64 = std::env::var("VEXPORT_SCALE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+        // (title start, bytes): skews of 0xf70, 0, 0x230 and 0x10 into a page.
+        let copies: Vec<(u64, u64)> = vec![
+            (0x1_2345_5f70, (scale << 20) + 0x3340),
+            (0x0_7000_0000, (scale << 20) / 2 + 3 * 4096 + 16),
+            (0x0_5000_1230, (scale << 20) / 3 * 2 + 0x1230),
+            (0x0_0abc_0010, (scale << 20) / 8 + 0x7770),
+        ];
+        let total: u64 = copies.iter().map(|c| c.1).sum();
+        let sizes: Vec<u64> = copies.iter().map(|&(_, len)| len.next_multiple_of(64 << 10)).collect();
+        let bufs: Vec<ID3D12Resource> = sizes.iter().map(|&size| gpu.default_uav(size)).collect();
+        // Bytes that are not all the same, copied in from a pattern of 64 MiB.
+        const PATTERN: u64 = 64 << 20;
+        let (pattern, pattern_ptr, _) = gpu.shared_buffer(PATTERN);
+        for i in 0..(PATTERN / 8) as usize {
+            // SAFETY: inside the mapping.
+            unsafe { pattern_ptr.cast::<u64>().add(i).write((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5A5A) };
+        }
+        for (buf, &size) in bufs.iter().zip(&sizes) {
+            let mut at = 0;
+            while at < size {
+                let n = (size - at).min(PATTERN);
+                // SAFETY: our open list, live buffers, ranges inside them.
+                unsafe { gpu.list.CopyBufferRegion(buf, at, &pattern, (at / 4096 * 64) % (PATTERN / 2), n.min(PATTERN / 2)) };
+                at += n.min(PATTERN / 2);
+            }
+        }
+        gpu.submit_and_wait();
+        // The results, in the PC's memory as the runtime has them (16 MB).
+        let (_differs, differs_ptr, differs_gpu) = gpu.shared_buffer(16 << 20);
+        let whole = |shift: u32| -> Vec<CardSpan> {
+            copies
+                .iter()
+                .map(|&(start, len)| CardSpan {
+                    from: 0,
+                    to: len as u32,
+                    first: 0,
+                    pieces: (((start + len - 1) >> shift) - (start >> shift) + 1) as u32,
+                    skew: (start & ((1 << shift) - 1)) as u32,
+                    shift,
+                })
+                .collect()
+        };
+        let timed = |gpu: &mut WarpHarness, what: &str| {
+            let t = std::time::Instant::now();
+            gpu.submit_and_wait();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            println!("{what}: {ms:.2} ms");
+            assert!(ms < 500.0, "{what} took {ms:.0} ms");
+            ms
+        };
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for shift in [PIECE_SHIFT, FINE_SHIFT] {
+            let pso = compile_cs(&gpu.device, &crate::host::card_compare_source(shift)).expect("the compare");
+            let hashes: Vec<ID3D12Resource> = sizes.iter().map(|&size| gpu.default_uav(crate::shadow::card_hash_bytes_at(size, shift))).collect();
+            let spans = whole(shift);
+            let pieces: u32 = spans.iter().map(|s| s.pieces).sum();
+            // Passes of `spans[i]` for copy `i`, results from dword `at` on.
+            let record = |gpu: &mut WarpHarness, passes: &[(usize, CardSpan, u32)], mode: u32| {
+                // SAFETY: our open list, live buffers, the compare's own root
+                // signature; the pieces lie in the buffers and their results in `differs`.
+                unsafe {
+                    gpu.list.SetComputeRootSignature(&pso.root);
+                    gpu.list.SetPipelineState(&pso.pso);
+                    gpu.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                    for (i, span, at) in passes {
+                        assert!(u64::from(at + span.pieces) * 4 <= 16 << 20);
+                        gpu.list.SetComputeRootShaderResourceView(1, bufs[*i].GetGPUVirtualAddress());
+                        gpu.list.SetComputeRootUnorderedAccessView(2, hashes[*i].GetGPUVirtualAddress());
+                        crate::host::card_pass(&gpu.list, span, copies[*i].1.next_multiple_of(16) as u32, *at, mode);
+                    }
+                }
+            };
+            let mut at = 0;
+            let all: Vec<(usize, CardSpan, u32)> = spans
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    at += s.pieces;
+                    (i, *s, at - s.pieces)
+                })
+                .collect();
+            let name = if shift == FINE_SHIFT { "4 KiB" } else { "64 KiB" };
+            for mode in [0u32, 1, 2] {
+                record(&mut gpu, &all, mode);
+                timed(&mut gpu, &format!("{name}, mode {mode}: {} MB whole, {pieces} pieces", total >> 20));
+            }
+            // The last 3,000 pieces of the largest copy: a large `first`.
+            let last = CardSpan { first: spans[0].pieces - 3000, pieces: 3000, ..spans[0] };
+            record(&mut gpu, &[(0, last, 0)], 2);
+            timed(&mut gpu, &format!("{name}, mode 2: the last 3000 pieces (first {})", last.first));
+            // Small passes at places all over the copies, as declared ranges
+            // and sends give them: 4,000 of 1 to 16 pieces.
+            let mut small = Vec::new();
+            let mut at = 0;
+            for _ in 0..4000 {
+                let i = (next() % copies.len() as u64) as usize;
+                let n = 1 + (next() % 16) as u32;
+                let first = (next() % u64::from(spans[i].pieces - n)) as u32;
+                small.push((i, CardSpan { first, pieces: n, ..spans[i] }, at));
+                at += n;
+            }
+            for mode in [0u32, 2] {
+                record(&mut gpu, &small, mode);
+                timed(&mut gpu, &format!("{name}, mode {mode}: 4000 small passes, {at} pieces"));
+            }
+            // Hashed whole again, then bytes changed: far into copy 0, its
+            // last byte (its last page, partial), the first byte of copy 1.
+            record(&mut gpu, &all, 0);
+            gpu.submit_and_wait();
+            let changes = [(0usize, copies[0].1 * 3 / 4 + 12345), (0, copies[0].1 - 1), (1, 0)];
+            let (bytes, bytes_ptr, _) = gpu.shared_buffer(64 << 10);
+            for (k, &(i, off)) in changes.iter().enumerate() {
+                // SAFETY: inside the mapping; our open list, live buffers.
+                unsafe {
+                    // (Another value at each grain: the bytes of the round before stay.)
+                    bytes_ptr.add(k * 16).write_bytes(0xA5 ^ shift as u8, 16);
+                    gpu.list.CopyBufferRegion(&bufs[i], off, &bytes, (k * 16) as u64, 1);
+                }
+            }
+            gpu.submit_and_wait();
+            record(&mut gpu, &all, 1);
+            timed(&mut gpu, &format!("{name}, mode 1 after three bytes changed"));
+            let mut found = Vec::new();
+            for (i, span, at) in &all {
+                for p in 0..span.pieces {
+                    // SAFETY: inside the mapping, which the card has written.
+                    if unsafe { differs_ptr.cast::<u32>().add((at + p) as usize).read_volatile() } & 1 != 0 {
+                        found.push((*i, p));
+                    }
+                }
+            }
+            let mut wanted: Vec<(usize, u32)> = changes
+                .iter()
+                .map(|&(i, off)| (i, (((copies[i].0 + off) >> shift) - (copies[i].0 >> shift)) as u32))
+                .collect();
+            wanted.sort_unstable();
+            wanted.dedup();
+            assert_eq!(found, wanted, "{name}: the pieces flagged");
+        }
+        // The fetch of 1 GB of copy 0 into the PC's memory, as the relay's
+        // list has it: one copy per piece.
+        let len = 1u64 << 30;
+        let (down, _, _) = gpu.shared_buffer(len);
+        for shift in [PIECE_SHIFT, FINE_SHIFT] {
+            let grain = 1u64 << shift;
+            let mut n = 0;
+            // SAFETY: our open list, live buffers, ranges inside them.
+            unsafe {
+                let mut at = 0;
+                while at + grain <= len.min(copies[0].1) {
+                    gpu.list.CopyBufferRegion(&down, at, &bufs[0], at, grain);
+                    n += 1;
+                    at += grain;
+                }
+            }
+            timed(&mut gpu, &format!("fetch of {n} pieces of {} KiB", grain >> 10));
         }
     }
 

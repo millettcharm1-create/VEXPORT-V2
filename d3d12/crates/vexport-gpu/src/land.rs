@@ -134,7 +134,11 @@ pub(crate) mod stat {
     pub(crate) const TB_WORK: usize = 33;
     pub(crate) const TB_WRITTEN: usize = 34;
     pub(crate) const TB_REPLACED: usize = 35;
-    pub(crate) const COUNT: usize = 36;
+    /// The relay's fetches: pieces copied down, and the copy commands they
+    /// were recorded as ([`super::joined_fetches`]).
+    pub(crate) const FETCH_PIECES: usize = 36;
+    pub(crate) const FETCH_COMMANDS: usize = 37;
+    pub(crate) const COUNT: usize = 38;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -231,6 +235,46 @@ pub(crate) fn log(frames: f64) {
         mb(s[stat::HAD_BYTES]),
         u8::from(skip_on()),
     );
+    tracing::info!(
+        "fetching and landing per frame: {:.0} pieces fetched in {:.0} copy commands (VEXPORT_FETCH_JOIN={}); {:.0} pages put \
+         through a view of ours left out as the same as the CPU's side (VEXPORT_LAND_PAGE_TEST={})",
+        s[stat::FETCH_PIECES],
+        s[stat::FETCH_COMMANDS],
+        u8::from(fetch_join()),
+        PAGES_SAME.swap(0, Ordering::Relaxed) as f64 / frames,
+        u8::from(page_test()),
+    );
+}
+
+/// Whether the relay's fetch of pieces records one copy command for each run
+/// of pieces that lie one behind the other in the same copy and in the fetch's
+/// memory, not one for each piece (`crate::policy::Strategy::FetchJoin`).
+pub(crate) fn fetch_join() -> bool {
+    crate::policy::on(crate::policy::Strategy::FetchJoin)
+}
+
+/// The copies of a fetch (the copy they come from as a key, from, to in it,
+/// and where they go in the fetch's memory), in the order given, as the copy
+/// commands to record: each run of copies that begin in the same copy where
+/// the one before ends and lie right behind it in the fetch's memory is one,
+/// (the index of its first copy, from, bytes, where it goes). The same bytes
+/// go to the same places; only fewer commands carry them. Empty copies are
+/// left out.
+pub(crate) fn joined_fetches(copies: &[(usize, usize, usize, u64)]) -> Vec<(usize, usize, u64, u64)> {
+    let mut out: Vec<(usize, usize, u64, u64)> = Vec::with_capacity(copies.len());
+    let mut last: Option<(usize, usize, u64)> = None;
+    for (i, &(key, lo, hi, at)) in copies.iter().enumerate() {
+        if lo >= hi {
+            continue;
+        }
+        let len = (hi - lo) as u64;
+        match (out.last_mut(), last) {
+            (Some(run), Some((key0, end, to))) if key0 == key && end == lo && to == at => run.2 += len,
+            _ => out.push((i, lo, len, at)),
+        }
+        last = Some((key, hi, at + len));
+    }
+    out
 }
 
 /// Threads kept for landing, and the work they are at.
@@ -629,6 +673,30 @@ impl Notes {
 /// Pieces whose differing bytes title memory held already ([`piece_at`]), since the start.
 pub(crate) static SAME: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// What the last [`piece`] on this thread looked at: its 4 KiB pages,
+    /// those in which a byte differs from the reference (the CPU's side), and
+    /// 1 if title memory held the differing bytes already. Plain data (no
+    /// destructor, `AGENTS.md`: runtime traps).
+    static LOOKED: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// [`LOOKED`], for `crate::memclass`'s why of what is fetched (by the class
+/// of the copy the caller merged into).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn looked() -> [u32; 3] {
+    LOOKED.try_with(std::cell::Cell::get).unwrap_or_default()
+}
+
+/// Sets [`LOOKED`] (with diagnostics; nothing without).
+#[inline]
+fn looked_at(pages: usize, differing: usize, same: bool) {
+    #[cfg(feature = "diagnostics")]
+    let _ = LOOKED.try_with(|l| l.set([pages as u32, differing as u32, u32::from(same)]));
+    let _ = (pages, differing, same);
+}
+
 /// Lands one piece: `parts` (offsets from and to) of the bytes at `now`,
 /// which the card wrote, go into title memory from `title` on and into
 /// `held` ([`crate::safecopy::merge`] says how, and what `take` is). The
@@ -650,6 +718,27 @@ pub(crate) unsafe fn piece(
     unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
 }
 
+/// Whether a piece put through a view of ours leaves out, with one compare of
+/// 32 bytes at a time, the 4 KiB pages in which the card's bytes are those
+/// the copy's CPU side holds (`crate::policy::Strategy::LandPageTest`).
+///
+/// Through the title's own address the pages that differ were looked for
+/// first already (the guard is opened only for them). Through a view of ours
+/// every page went to [`new_cells`], a pass of 8 bytes at a time, and then to
+/// the merge, a second pass: about nine in ten of the bytes fetched are the
+/// same as before (gameplay, 2026-12-01: 13.5 MB fetched a frame for 1.5 MB
+/// landed), and those two passes were most of the merging's time. A page whose
+/// bytes are all the same has no cell to note and nothing to merge (the merge
+/// of equal bytes reads no title memory and stores nothing), so what title
+/// memory, the CPU's side and the notes end with is the same either way.
+fn page_test() -> bool {
+    crate::policy::on(crate::policy::Strategy::LandPageTest)
+}
+
+/// Since the last frame-rate line: pages of pieces put through a view of ours
+/// that [`page_test`] left out.
+static PAGES_SAME: AtomicU64 = AtomicU64::new(0);
+
 /// [`piece`], and whether a view of ours is looked for.
 ///
 /// # Safety
@@ -664,7 +753,28 @@ unsafe fn piece_at(
     beside: bool,
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
+    // SAFETY: the caller's.
+    unsafe { piece_with(title, now, held, parts, take, notes, beside, page_test(), copy) }
+}
+
+/// [`piece_at`], and whether [`page_test`] is on.
+///
+/// # Safety
+/// [`piece`]'s.
+#[allow(clippy::too_many_arguments)]
+unsafe fn piece_with(
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: &[(usize, usize)],
+    take: bool,
+    notes: &mut Notes,
+    beside: bool,
+    page_test: bool,
+    copy: *const crate::shadow::Shadow,
+) -> u64 {
     let Some(end) = parts.last().map(|p| p.1) else {
+        looked_at(0, 0, false);
         return 0;
     };
     // From here until the piece is put the runtime changes no mapping: our
@@ -689,7 +799,12 @@ unsafe fn piece_at(
             }
         });
         let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+            let mut looked = 0;
+            for_pages(title, parts, |_, _| {
+                count(stat::PAGES, 1);
+                looked += 1;
+            });
+            looked_at(looked, 0, false);
             return 0;
         };
         // What differs from the reference but is in title memory already: a copy at its place in a list that
@@ -709,14 +824,17 @@ unsafe fn piece_at(
                 }
             });
             if same {
+                let mut looked = 0;
                 for_pages(title, parts, |from, n| {
                     count(stat::PAGES, 1);
+                    looked += 1;
                     if differing[(title + from) / PAGE - base] {
                         // SAFETY: the caller's: both are ours for the part's bytes, and nothing else writes `held`.
                         unsafe { std::ptr::copy_nonoverlapping(now.add(from), held.add(from), n) };
                     }
                 });
                 SAME.fetch_add(1, Ordering::Relaxed);
+                looked_at(looked, differing.iter().filter(|&&d| d).count(), true);
                 return 0;
             }
         }
@@ -732,9 +850,17 @@ unsafe fn piece_at(
     let mut span: Option<(usize, usize)> = None;
     // The cells of each page that something was put into ([`new_cells`]).
     let mut landed: Vec<(usize, crate::watch::Cells)> = Vec::new();
+    let mut same = 0u64;
     for_pages(title, parts, |from, n| {
         pages += 1;
         if !differing[(title + from) / PAGE - base] {
+            return;
+        }
+        // Through a view of ours: a page with nothing new is left out
+        // ([`page_test`]). (Through the title's address it was looked at.)
+        // SAFETY: the caller's: both are ours for the part's bytes.
+        if beside.is_some() && page_test && !unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+            same += 1;
             return;
         }
         // (Before the merge makes the reference equal to the card's bytes.)
@@ -781,6 +907,9 @@ unsafe fn piece_at(
             }
         }
     });
+    if same > 0 {
+        PAGES_SAME.fetch_add(same, Ordering::Relaxed);
+    }
     crate::watch::landing_cells(&landed);
     if let Some((from, to)) = span {
         notes.spans.push((from, to - from));
@@ -797,6 +926,9 @@ unsafe fn piece_at(
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    // (Through a view of ours every page was merged: those with a new byte.)
+    let differ = if beside.is_some() { new_pages as usize } else { differing.iter().filter(|&&d| d).count() };
+    looked_at(pages as usize, differ, false);
     dwords * 4
 }
 

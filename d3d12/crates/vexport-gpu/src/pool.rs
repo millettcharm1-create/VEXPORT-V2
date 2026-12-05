@@ -35,6 +35,28 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// The bytes of a block of staging buffers: 16 MiB, not the 64 MiB of the texture blocks.
+const STAGING_BLOCK: u64 = 16 << 20;
+
+/// The bytes of a block of staging buffers: [`STAGING_BLOCK`], or `VEXPORT_STAGING_BLOCK_MB` (whole MiB, 8 to 64;
+/// `=64` as before), read once.
+///
+/// A texture keeps its staging piece for as long as its host copy lives (it is uploaded from again when the title
+/// writes the texture), and a block goes back only once none of its pieces is held: in session play-1201-171722
+/// (2026-12-01, a 31 GB PC, 237 MB free at the least, page faults 3,490 a frame at the median) the staging blocks
+/// were 512 MB of the PC's memory for 54 MB of staging alive ("staging of textures: 145 alive 54 MB, 144 kept by
+/// their texture"; "512 MB of their staging buffers"), and in play-1201-162450 320 MB for 58 MB. The small buffers'
+/// blocks were the same, and 8 MiB blocks there gave about 1 GB of the PC's memory back (`small::block_bytes`).
+/// A piece of more than half a block is a buffer of its own, let go with its texture.
+fn staging_block() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| staging_block_of(std::env::var("VEXPORT_STAGING_BLOCK_MB").ok().as_deref()))
+}
+
+/// [`staging_block`] for a value of `VEXPORT_STAGING_BLOCK_MB`.
+fn staging_block_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(STAGING_BLOCK, |mb| mb.clamp(8, 64) << 20)
+}
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -61,6 +83,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+    // Card first (`VEXPORT_CARD_FIRST`): its blocks are the card's, not the PC's, so the PC's pressure leaves them;
+    // while the card is tight (or card first is off) none is kept empty, so they drain back as their pieces go.
+    crate::residency::budget::card_first_observe(memory);
+    let card_limit = card_first_spares(limit);
+    if let Ok(mut pool) = STAGING_CARD.try_lock() {
+        pool.reclaim(tick, card_limit, true);
+    }
+    small::room_card_first(tick, card_limit.min(small::KEPT));
     small::room(
         tick,
         if crate::residency::critical_commit() {
@@ -74,6 +104,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 pub(crate) mod small;
+
+/// Empty blocks of card first's pools kept: `limit` while it is on and the card has room, else none.
+fn card_first_spares(limit: usize) -> usize {
+    card_first_spares_of(crate::residency::budget::card_first_on(), crate::residency::budget::card_first_tight(), limit)
+}
+
+fn card_first_spares_of(on: bool, tight: bool, limit: usize) -> usize {
+    if on && !tight { limit } else { 0 }
+}
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
@@ -237,16 +276,62 @@ struct Pool<B> {
     /// Blocks let go since last asked (`small::let_go`).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     let_go: u64,
+    /// Its place in [`BLOCK_BYTES`] and [`LET_GO_BYTES`] ([`Pool::counted`]); [`NOT_COUNTED`]: none (tests).
+    id: usize,
+    /// For a pool of card memory the CPU maps (`VEXPORT_CARD_FIRST`): its kind in `residency::budget`'s card-first
+    /// counts ([`Pool::card_first`]); [`NOT_COUNTED`]: not such a pool.
+    card: usize,
 }
+
+/// The pools whose blocks are counted for the memory line's rates (`crate::residency::budget`): blocks of
+/// textures, of their staging buffers, of small upload and of small shared buffers.
+pub(crate) const COUNTED_TEXTURES: usize = 0;
+pub(crate) const COUNTED_STAGING: usize = 1;
+pub(crate) const COUNTED_UPLOAD: usize = 2;
+pub(crate) const COUNTED_SHARED: usize = 3;
+const NOT_COUNTED: usize = usize::MAX;
+/// Bytes of the blocks each counted pool has now, and of those it let go since the start.
+pub(crate) static BLOCK_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) static LET_GO_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
         Pool::with_block(most, BLOCK)
     }
 
+    /// Its blocks are `block` bytes from now on: only while it has none (a setting read after the pool was made).
+    fn sized(&mut self, block: u64) {
+        if self.blocks.iter().all(Option::is_none) && self.resting.is_empty() {
+            self.block = block;
+        }
+    }
+
     /// A pool whose blocks are `block` bytes.
     const fn with_block(most: usize, block: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, block, let_go: 0 }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            block,
+            let_go: 0,
+            id: NOT_COUNTED,
+            card: NOT_COUNTED,
+        }
+    }
+
+    /// The same pool, its blocks counted at `id` of [`BLOCK_BYTES`] and [`LET_GO_BYTES`].
+    const fn counted(mut self, id: usize) -> Pool<B> {
+        self.id = id;
+        self
+    }
+
+    /// The same pool, its blocks card memory the CPU maps made for card first, counted as `kind` there
+    /// (`crate::residency::budget::card_first_made`), not with the PC's memory.
+    const fn card_first(mut self, kind: usize) -> Pool<B> {
+        self.card = kind;
+        self
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -338,6 +423,12 @@ impl<B: Clone> Pool<B> {
             }
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(self.block), used_to: 0, made, since: crate::host::now_ms() });
+        if let Some(bytes) = BLOCK_BYTES.get(self.id) {
+            bytes.fetch_add(self.block, Ordering::Relaxed);
+        }
+        if self.card != NOT_COUNTED {
+            crate::residency::budget::card_first_made(self.card, self.block);
+        }
         i
     }
 
@@ -380,6 +471,13 @@ impl<B: Clone> Pool<B> {
                     if spare > most {
                         *block = None;
                         self.let_go += 1;
+                        if let (Some(bytes), Some(gone)) = (BLOCK_BYTES.get(self.id), LET_GO_BYTES.get(self.id)) {
+                            bytes.fetch_sub(self.block, Ordering::Relaxed);
+                            gone.fetch_add(self.block, Ordering::Relaxed);
+                        }
+                        if self.card != NOT_COUNTED {
+                            crate::residency::budget::card_first_gone(self.card, self.block);
+                        }
                     }
                 }
             }
@@ -406,8 +504,13 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT).counted(COUNTED_TEXTURES));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT).counted(COUNTED_STAGING));
+/// Blocks of texture staging in card memory the CPU maps (`VEXPORT_CARD_FIRST`): looked in first while card first
+/// is on. The CPU only writes staging (zeros for a piece used again, then the detiled texels, `texture.rs`
+/// `Staging::detile`), and the card copies from it into the texture, from its own memory now.
+static STAGING_CARD: Mutex<Pool<Upload>> =
+    Mutex::new(Pool::new(STAGING_KEPT).card_first(crate::residency::budget::CARD_STAGING_BLOCKS));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -425,15 +528,16 @@ pub(crate) fn texture_room() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let staging = lock(&STAGING);
+    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), staging.blocks() as u64 * (staging.block >> 20)]
 }
 
-/// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+/// Part of a block of mapped upload memory, back in its pool when dropped: [`STAGING`], or [`STAGING_CARD`] (`true`).
+pub(crate) struct StagingPiece(Piece, bool);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        lock(if self.1 { &STAGING_CARD } else { &STAGING }).give(self.0, now());
     }
 }
 
@@ -445,7 +549,27 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let block = staging_block();
+    // Card first: a piece of a card block if one has room or the card's budget has room for a new one; else the
+    // PC's, as before. (A new card block takes none of the PC's memory, so the PC's gates below do not ask.)
+    if crate::residency::budget::card_first_on() {
+        let mut pool = lock(&STAGING_CARD);
+        pool.sized(block);
+        if let Some((piece, memory, again)) = pool.take(bytes, 512, now(), || {
+            if !crate::residency::budget::card_first_room(block) {
+                return None;
+            }
+            let (buffer, data) = host.mapped_card_buffer(block, false)?;
+            crate::host::name(&buffer, || "staging of textures (a block in card memory the CPU maps, VEXPORT_CARD_FIRST)".into());
+            Some(Upload(buffer, data))
+        }) {
+            drop(pool);
+            return Some(handed(StagingPiece(piece, true), memory, piece, bytes, again));
+        }
+    }
+    let mut pool = lock(&STAGING);
+    pool.sized(block);
+    let (piece, memory, again) = pool.take(bytes, 512, now(), || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -453,11 +577,21 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        // Under pressure with `VEXPORT_PC_BUDGET`, at most so many new bytes a second for those (pieces of the
+        // blocks made already are still taken above): the texture is asked for again later.
+        if speculative && !crate::residency::budget::admit_staging_growth(block) {
+            return None;
+        }
+        let (buffer, data) = host.upload_buffer(block)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
-    let owned = StagingPiece(piece);
+    drop(pool);
+    Some(handed(StagingPiece(piece, false), memory, piece, bytes, again))
+}
+
+/// [`staging`]'s answer for `piece` of a block's `memory`: zeros where it was used before.
+fn handed(owned: StagingPiece, memory: Upload, piece: Piece, bytes: u64, again: bool) -> (StagingPiece, ID3D12Resource, u64, *mut u8) {
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
     if again {
@@ -466,7 +600,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    (owned, memory.0, piece.start, data)
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -751,6 +885,32 @@ mod tests {
     /// bytes between pieces; an empty block let go past those kept is
     /// counted once.
     #[test]
+    fn staging_blocks_are_16_mib_unless_asked() {
+        use super::staging_block_of;
+        const M: u64 = 1 << 20;
+        assert_eq!(staging_block_of(None), 16 * M);
+        assert_eq!(staging_block_of(Some("64")), 64 * M);
+        assert_eq!(staging_block_of(Some(" 32 ")), 32 * M);
+        assert_eq!(staging_block_of(Some("2")), 8 * M);
+        assert_eq!(staging_block_of(Some("1000")), 64 * M);
+        assert_eq!(staging_block_of(Some("x")), 16 * M);
+    }
+
+    /// A pool takes a block size given before its first block, not after.
+    #[test]
+    fn a_pool_is_sized_only_while_it_has_no_block() {
+        let mut pool: Pool<u64> = Pool::new(STAGING_KEPT);
+        pool.sized(16 << 20);
+        // Pieces of more than half a 16 MiB block are not pooled.
+        assert!(pool.take(9 << 20, 512, 0, || Some(1)).is_none());
+        let (piece, _, _) = pool.take(8 << 20, 512, 0, || Some(1)).unwrap();
+        assert_eq!(pool.blocks(), 1);
+        pool.sized(64 << 20);
+        assert!(pool.take(9 << 20, 512, 0, || Some(2)).is_none());
+        pool.give(piece, 0);
+    }
+
+    #[test]
     fn unused_bytes_and_blocks_let_go_are_counted() {
         const B: u64 = 16 * 65536;
         let mut pool: Pool<u32> = Pool::with_block(1, B);
@@ -772,6 +932,20 @@ mod tests {
         pool.reclaim(0, 1, true);
         assert_eq!((pool.blocks(), pool.unused()), (1, [B, 0]));
         assert_eq!(std::mem::take(&mut pool.let_go), 1);
+    }
+
+    /// Card first's empty blocks stay only while it is on and the card is not tight: else they go at the sweep.
+    #[test]
+    fn card_first_blocks_drain_while_the_card_is_tight() {
+        assert_eq!(card_first_spares_of(true, false, SPARE_KEPT), SPARE_KEPT);
+        assert_eq!(card_first_spares_of(true, true, SPARE_KEPT), 0);
+        assert_eq!(card_first_spares_of(false, false, SPARE_KEPT), 0);
+        // A card pool's blocks are counted as card first's, not the PC's.
+        let mut pool: Pool<u32> = Pool::with_block(1, 1 << 20).card_first(crate::residency::budget::CARD_STAGING_BLOCKS);
+        let (piece, _, _) = pool.take(4096, 512, 0, || Some(1)).unwrap();
+        pool.give_at(piece, 0);
+        pool.reclaim(0, 0, true);
+        assert_eq!(pool.blocks(), 0);
     }
 
     #[test]

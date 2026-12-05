@@ -32,6 +32,10 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod lazy;
+mod watched;
+pub(crate) use lazy::ensure as lazy_ensure;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -81,9 +85,19 @@ fn address_range(flags: u64) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
-        _ => return (0, u32::MAX as usize),
+        _ => return claimed(0, u32::MAX as usize),
     };
-    (1 << 32, (1 << bits) - 1)
+    claimed(1 << 32, (1 << bits) - 1)
+}
+
+/// `[lowest, highest]` narrowed to the GPU address range claimed for title memory, with `VEXPORT_GPU_VA_CLAIM=1`
+/// (vexport-gpu `gpuva`): memory there can have the same GPU address as its own. As asked otherwise.
+fn claimed(lowest: usize, highest: usize) -> (usize, usize) {
+    #[cfg(windows)]
+    if let Some(range) = vexport_gpu::gpu_va_title_range(lowest, highest) {
+        return range;
+    }
+    (lowest, highest)
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -254,6 +268,12 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        // A page committed on first use ([`lazy`]) is committed memory to the title.
+        if info.host.State == MEM_RESERVE && lazy::is_lazy(address as usize) {
+            info.host.State = MEM_COMMIT;
+            info.host.Protect = PAGE_READWRITE;
+            info.host.RegionSize = PAGE;
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -413,6 +433,10 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Made with `SEC_COMMIT` ([`whole_sections`]): every page is committed
+    /// already, and no view of it is committed again (the bits above are
+    /// still set, as "shown or written once").
+    whole: bool,
 }
 
 impl Section {
@@ -428,19 +452,12 @@ impl Section {
     /// `VEXPORT_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VEXPORT_SECTION_WINDOW").is_none_or(|v| v != "0"));
         if !*ON || index + n > self.pages {
             return None;
         }
-        let base = *self.window.get_or_init(|| {
-            // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
-        });
-        if base == 0 {
-            return None;
-        }
+        let base = self.base()?;
         let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
         let mut page = index;
         while page < index + n {
@@ -452,7 +469,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !self.whole && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
             for p in page..page + run {
@@ -465,6 +482,17 @@ impl Section {
 }
 
 impl Section {
+    /// The section's whole view ([`Section::window`]), mapped on first use; None if the host gave none. Mapping it
+    /// commits nothing.
+    fn base(&self) -> Option<usize> {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let base = *self.window.get_or_init(|| {
+            // SAFETY: the whole of a section we own.
+            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+        });
+        (base != 0).then_some(base)
+    }
+
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
@@ -480,7 +508,7 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if !self.whole && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
         for p in pages {
@@ -499,6 +527,8 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        // Its pages' notes go with it: a section made later at the same address is another.
+        watched::section_gone(self as *const Section as usize);
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -586,6 +616,7 @@ impl Shown {
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        lazy::forget(base, len);
         if len / PAGE > SHORT {
             self.long.retain(|view| view.0 != base);
             return;
@@ -729,6 +760,46 @@ thread_local! {
     static TEST_SECTION_PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether physical-page sections are made with `SEC_COMMIT`: always under
+/// Wine (below), and on Windows with `VEXPORT_TITLE_ONE_COPY`
+/// (`vexport_gpu`'s policy.rs `TitleOneCopy`), so that the GPU side can open
+/// a section as a host heap (`OpenExistingHeapFromFileMapping` refuses a
+/// `SEC_RESERVE` one, inplace.rs) and read the title's GPU read-only memory
+/// where it lies instead of keeping a host copy of it.
+///
+/// What it costs: `SEC_COMMIT` of a pagefile-backed section takes the commit
+/// charge of the whole section when it is made (the title asks for 6.1 GiB
+/// of pages at once), but no RAM: a page takes RAM when it is first touched,
+/// as a committed private page does. So "private"/commit in the memory line
+/// rises by what the title asked for and never mapped (not measured yet), and
+/// the PC's commit limit (RAM + pagefile) must hold it; where it does not, a
+/// section is made reserved as before ([`note_whole_refused`]).
+fn whole_sections() -> bool {
+    static WHOLE: LazyLock<bool> = LazyLock::new(|| {
+        let on = on_wine() || vexport_gpu::title_one_copy_sections();
+        if on && !on_wine() {
+            tracing::info!(
+                "physical pages: sections made committed (SEC_COMMIT, VEXPORT_TITLE_ONE_COPY): their whole size is charged                  to the commit limit when made, RAM only when touched"
+            );
+        }
+        on
+    });
+    *WHOLE
+}
+
+/// A section [`whole_sections`] wanted committed was refused: said a few
+/// times, and the section is made reserved.
+fn note_whole_refused(size: usize, error: std::io::Error) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::warn!(
+            size,
+            %error,
+            "VEXPORT_TITLE_ONE_COPY: a section of physical pages could not be made committed (commit limit?): reserved              instead, its memory is copied as before"
+        );
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -752,21 +823,34 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     for first in (0..n).step_by(per) {
         let here = per.min(n - first);
         let size = here * PAGE;
-        // SAFETY: plain section creation.
-        let handle = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                // Under Wine a committed section is a sparse file, free until
-                // touched, and committing a reserved one page by page costs a
-                // wineserver request each that scans every range committed so
-                // far: commit it whole there.
-                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
+        let make = |kind: u32| {
+            // SAFETY: plain section creation.
+            unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | kind,
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            }
         };
+        // Under Wine a committed section is a sparse file, free until
+        // touched, and committing a reserved one page by page costs a
+        // wineserver request each that scans every range committed so far:
+        // commit it whole there. With `VEXPORT_TITLE_ONE_COPY` too
+        // ([`whole_sections`]), so the GPU side can open it as a heap.
+        let mut whole = whole_sections();
+        let mut handle = make(if whole { SEC_COMMIT } else { SEC_RESERVE });
+        if handle.is_null() && whole && !on_wine() {
+            // The whole charge refused (error 1450 at the commit limit: the
+            // title asks for 6.1 GiB at once): reserved, as without the
+            // switch; this section is copied as before.
+            whole = false;
+            note_whole_refused(size, std::io::Error::last_os_error());
+            handle = make(SEC_RESERVE);
+        }
         if handle.is_null() {
             // (Read before the sections made so far close, with `sections`.)
             let error = std::io::Error::last_os_error();
@@ -780,6 +864,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             pages: here,
             window: std::sync::OnceLock::new(),
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            whole,
         }));
     }
     tracing::debug!(
@@ -791,7 +876,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     for section in &sections {
-        vexport_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, on_wine());
+        vexport_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, section.whole);
     }
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -829,8 +914,93 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    discard_freed(&gone);
     drop(gone);
     1
+}
+
+/// Whether freed pages' RAM is handed back ([`discard_freed`]); on unless `VEXPORT_DISCARD_FREED=0`, and never under
+/// Wine, whose sections are sparse files (they cost nothing until touched, and its `MEM_RESET` on a file view is not
+/// the Windows one).
+fn discard_freed_on() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VEXPORT_DISCARD_FREED").is_none_or(|v| v != "0"));
+    *ON && !on_wine()
+}
+
+/// Hands the RAM of pages the title freed back to Windows when nothing can read them any more.
+///
+/// A section lives while any of its pages does (the title's 6.1 GiB come in one call, so in one section unless
+/// `VEXPORT_SECTION_MB`), and its committed pages kept their bytes in RAM until the last of them was freed: what the
+/// title gave back stayed resident. Freed pages are unreachable once no view shows them: their numbers are gone from
+/// the table, and an allocation never reuses a section. Those that were committed are reset (`MEM_RESET` through the
+/// section's own view, [`Section::base`]): Windows drops their bytes instead of keeping or paging them. Measured on
+/// Windows 11 26200, 1 GiB section, the title's view unmapped first: available RAM +1036 MiB with the reset, -5 MiB
+/// without (scratch probe, not in the repository). The commit charge stays (a section's pages cannot be decommitted).
+/// A page still shown somewhere is left alone (it stays readable through its views until unmapped, as before), and so
+/// is a section this call frees whole (its drop gives everything back).
+fn discard_freed(gone: &[Slice]) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use windows_sys::Win32::System::Memory::MEM_RESET;
+    if gone.is_empty() || !discard_freed_on() {
+        return;
+    }
+    // By section: the pages freed here.
+    let mut by_section: HashMap<usize, (Arc<Section>, Vec<usize>)> = HashMap::new();
+    for slice in gone {
+        by_section
+            .entry(Arc::as_ptr(&slice.section) as usize)
+            .or_insert_with(|| (slice.section.clone(), Vec::new()))
+            .1
+            .push(slice.index);
+    }
+    static RELEASED: AtomicU64 = AtomicU64::new(0);
+    let mut released = 0usize;
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    for (_, (section, mut indices)) in by_section {
+        // `gone` and the clone above hold the rest: nobody else does, so the section goes when they drop.
+        if Arc::strong_count(&section) <= indices.len() + 1 {
+            continue;
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        let committed = |p: usize| section.committed[p / 64].load(Ordering::Acquire) >> (p % 64) & 1 != 0;
+        let dead = |p: usize| committed(p) && shown.at(&Slice { section: section.clone(), index: p }).is_empty();
+        let Some(base) = section.base() else { continue };
+        let mut i = 0;
+        while i < indices.len() {
+            if !dead(indices[i]) {
+                i += 1;
+                continue;
+            }
+            let run = 1 + indices[i + 1..]
+                .iter()
+                .zip(1..)
+                .take_while(|&(&p, k)| p == indices[i] + k && dead(p))
+                .count();
+            // SAFETY: pages of our own whole-section view that nothing reads any more.
+            let ok = !unsafe { VirtualAlloc((base + indices[i] * PAGE) as *const c_void, run * PAGE, MEM_RESET, PAGE_READWRITE) }
+                .is_null();
+            if ok {
+                released += run * PAGE;
+            }
+            i += run;
+        }
+    }
+    drop(shown);
+    if released == 0 {
+        return;
+    }
+    let total = RELEASED.fetch_add(released as u64, Ordering::Relaxed) + released as u64;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mib = released >> 20,
+            "freed physical pages: their RAM given back to Windows (VEXPORT_DISCARD_FREED=0: kept until the section goes)"
+        );
+    } else {
+        tracing::debug!(mib = released >> 20, total_mib = total >> 20, "freed physical pages given back");
+    }
 }
 
 /// A view of our own on consecutive slices of one section, committed and
@@ -860,7 +1030,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.whole && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -938,10 +1108,18 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// One view per run of consecutive pages, not one per page: each view
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
+/// The kernel is about to write `[at, at + len)` of title memory for the title (a file read, a DirectStorage read
+/// into memory): held pages there go back to their section first and are never held again ([`watched`]).
+pub(crate) fn kernel_target(at: usize, len: usize) {
+    watched::kernel_target(at, len);
+}
+
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
+    // Pages held as write-watched memory go back to their section first, and none is taken while this writes.
+    let _busy = watched::busy(&runs);
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
@@ -965,6 +1143,8 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
 /// would then copy.
 pub(crate) struct PageWindow {
     view: Window,
+    /// Its pages are not taken as write-watched memory while it lives ([`watched::busy`]).
+    _busy: Option<watched::Busy>,
     within: usize,
     len: usize,
 }
@@ -998,12 +1178,14 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    let busy = watched::busy(&runs);
     let view = match slice.section.window(slice.index, *n) {
         Some(at) => Window::Kept(at, slice.section.clone()),
         None => Window::Own(View::map(slice, *n)?),
     };
     Some(PageWindow {
         view,
+        _busy: busy,
         within: offset % PAGE,
         len,
     })
@@ -1342,7 +1524,7 @@ pub extern "system" fn XMemMapPhysicalPages(
                 })
             })
             .count();
-        if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+        if !map(&mut physical, base + i * PAGE, run * PAGE, first, true) {
             return std::ptr::null_mut();
         }
         i += run;
@@ -1438,7 +1620,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
                 let Some(slice) = physical.slice_at(from + k) else {
                     return false;
                 };
-                if !map(&mut physical, to + k, PAGE, slice) {
+                if !map(&mut physical, to + k, PAGE, slice, false) {
                     return false;
                 }
             }
@@ -1527,7 +1709,8 @@ fn alias_chunk() -> usize {
 /// are to show are looked up now, while their sources show them (the title maps other pages into
 /// its pool next); what comes back maps them, once, on whichever thread calls it.
 pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bool + Send> {
-    if ranges.iter().any(|&(to, from, _)| to as usize % PAGE != 0 || (from != 0 && from as usize % PAGE != 0)) {
+    let off_page = |at: u64| !(at as usize).is_multiple_of(PAGE);
+    if ranges.iter().any(|&(to, from, _)| off_page(to) || (from != 0 && off_page(from))) {
         // Not on pages: as before, in the call.
         let done = map_aliases(ranges);
         return Box::new(move || done);
@@ -1608,7 +1791,7 @@ fn alias_pages(pages: &[(usize, Option<Slice>)]) -> bool {
             unmap(&mut physical, to, run * PAGE);
             for (to, slice) in &part[i..i + run] {
                 if let Some(slice) = slice
-                    && !map(&mut physical, *to, PAGE, slice.clone())
+                    && !map(&mut physical, *to, PAGE, slice.clone(), false)
                 {
                     return false;
                 }
@@ -1854,7 +2037,15 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 }
                 vexport_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
-                (op.had, op.own) = (true, lean());
+                if watched::release(op.at, PAGE) {
+                    // A run held as write-watched memory ([`watched`]): a placeholder of its own again, here.
+                    physical.holes.insert(op.at, PAGE);
+                    if op.slice.is_none() {
+                        continue;
+                    }
+                } else {
+                    (op.had, op.own) = (true, lean());
+                }
             }
             // Part of a larger view.
             Some(_) => {
@@ -2026,9 +2217,13 @@ mod pool {
 ///
 /// Ported from Op-lite/OP-lite e5e7120 (there after CGBJ's main and fork
 /// codec_d 9af81bc2), as Trex/Dolores' op-lite branch carries it.
-fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, private_ok: bool) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
     if show(base, len, &slice, own, len <= PAGE) {
+        // `VEXPORT_PAGES_WATCHED=1`: a run that stays mapped here may be held as write-watched memory ([`watched`]).
+        if private_ok {
+            watched::note_mapped(base, len, &slice);
+        }
         note_view(physical, base, len, slice);
         return true;
     }
@@ -2054,6 +2249,9 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         physical.holes.remove(&at);
     }
     if show(base, len, &slice, false, false) {
+        if private_ok {
+            watched::note_mapped(base, len, &slice);
+        }
         note_view(physical, base, len, slice);
         return true;
     }
@@ -2076,8 +2274,11 @@ fn note_view(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     shown_mut().note(base, len, &slice);
     // New contents, read-write: the GPU side's copies no longer guard it.
     vexport_gpu::title_memory_remapped(base, len);
-    // What the range shows now, for the GPU side's in-place census.
-    vexport_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    // What the range shows now, for the GPU side's in-place census (a run held as write-watched memory is no view:
+    // said when it becomes one, `watched::move_back`).
+    if !watched::is_held(base) {
+        vexport_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    }
     physical.views.insert(base, (len, slice));
 }
 
@@ -2098,6 +2299,9 @@ fn split(base: usize, len: usize) {
 /// long already; `loud`: a refusal is said (not where the caller tries
 /// another way).
 fn show(base: usize, len: usize, slice: &Slice, own: bool, loud: bool) -> bool {
+    // A page held as write-watched memory at another address is a view of its section again before it is shown here
+    // too ([`watched`]).
+    watched::to_section(&[(slice.clone(), len / PAGE)]);
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -2130,7 +2334,13 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool, loud: bool) -> bool {
         }
         return false;
     }
-    if !slice.section.commit_shown(slice.index, base, len) {
+    // `VEXPORT_LAZY_PAGES=1`: pages not committed yet are committed on first use instead ([`lazy`]).
+    let shown = if lazy::on() && !slice.section.whole {
+        lazy::mark(base, len, slice)
+    } else {
+        slice.section.commit_shown(slice.index, base, len)
+    };
+    if !shown {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
@@ -2230,25 +2440,30 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             vexport_gpu::title_memory_splitting(at, size);
         }
         vexport_gpu::title_memory_unmapping(at, size);
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        });
+        // A run held as write-watched memory: its bytes back to its section, a placeholder again ([`watched`]).
+        let gone = if watched::release(at, size) {
+            1
+        } else {
+            // SAFETY: a view we mapped; it becomes a placeholder again.
+            counted(Call::Unmap, || unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: at as *mut c_void,
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                )
+            })
+        };
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
         if at < base {
-            map(physical, at, base - at, slice.clone());
+            map(physical, at, base - at, slice.clone(), false);
         }
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice });
+            map(physical, end, at + size - end, Slice { index, ..slice }, false);
         }
     }
 }
@@ -2343,6 +2558,8 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // Held runs there are views again first: the call must find what it always found ([`watched::title_freeing`]).
+    watched::title_freeing(address as usize, size);
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         vexport_gpu::title_memory_freed(address as usize, size);
@@ -2538,6 +2755,30 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// Freeing some pages of a section hands their RAM back (`discard_freed`) without touching what the title can
+    /// still read: a live page keeps its bytes, and so does a freed page a view still shows.
+    #[test]
+    fn freed_pages_go_back_and_what_is_still_readable_stays() {
+        let mut pages = [0usize; 4];
+        let mut n = 4;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        for (k, page) in pages.iter().enumerate() {
+            assert!(write_physical(std::slice::from_ref(page), 0, &[k as u8 + 1; 16]));
+        }
+        let view = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!view.is_null());
+        assert_eq!(XMemMapPhysicalPages(view, 1, pages[1..].as_ptr()), view);
+        // Pages 1-3 freed: 1 is still shown, 2 and 3 are dead, 0 keeps the section alive.
+        assert_eq!(XMemFreePhysicalPages(3, pages[1..].as_ptr()), 1);
+        // SAFETY: page 1 is still mapped read-write.
+        assert_eq!(unsafe { view.cast::<u8>().read() }, 2);
+        let mut live = page_window(&pages[..1], 0, 16).expect("a live page has a window");
+        assert_eq!(live.bytes(), &[1u8; 16]);
+        drop(live);
+        assert_eq!(XMemMapPhysicalPages(view, 1, std::ptr::null()), view);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
     }
 
     /// The two steps of a page-mapping copy: what the ranges are to show is looked up at the
@@ -2975,6 +3216,325 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(1024, pages.as_ptr()), 1);
     }
 
+    /// Held pages (`VEXPORT_PAGES_WATCHED`, [`watched`]): a run held at one address on this thread's mappings.
+    struct HeldOn;
+    impl HeldOn {
+        fn on() -> HeldOn {
+            watched::TEST_ON.with(|t| t.set(true));
+            HeldOn
+        }
+    }
+    impl Drop for HeldOn {
+        fn drop(&mut self) {
+            watched::TEST_ON.with(|t| t.set(false));
+        }
+    }
+
+    const MEM_PRIVATE: u32 = 0x2_0000;
+    const MEM_MAPPED: u32 = 0x4_0000;
+
+    /// Whether Windows' write watch answers for `[at, at + len)` (it does only for write-watched private memory).
+    fn write_watched(at: *mut c_void, len: usize) -> bool {
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        let mut found = [std::ptr::null_mut::<c_void>(); 16];
+        let (mut count, mut granularity) = (found.len(), 0u32);
+        // SAFETY: an answer array of `count` entries.
+        unsafe { GetWriteWatch(0, at, len, found.as_mut_ptr(), &mut count, &mut granularity) == 0 }
+    }
+
+    /// A page mapped at one address is held as write-watched private memory with its bytes; what the title writes
+    /// there goes back to the page when it is unmapped, and the page mapped again holds it.
+    #[test]
+    fn held_pages_are_watched_and_keep_their_bytes() {
+        let _on = HeldOn::on();
+        let pages = allocate(2);
+        assert!(write_physical(&pages, 0, &[0x5a; 2 * PAGE]));
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let at = |k: usize| a.wrapping_byte_add(k * PAGE);
+        assert_eq!(XMemMapPhysicalPages(at(0), 2, pages.as_ptr()), at(0));
+        assert_eq!(query(at(0)).host.Type, MEM_MAPPED, "a view until it has stayed");
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(at(0)).host.Type, MEM_PRIVATE);
+        assert!(write_watched(at(0), 2 * PAGE));
+        // SAFETY: mapped read-write.
+        unsafe {
+            assert_eq!(at(1).cast::<u8>().add(77).read(), 0x5a);
+            at(1).cast::<u64>().write(0x1122_3344);
+        }
+        assert_eq!(XMemMapPhysicalPages(at(0), 2, std::ptr::null()), at(0));
+        assert_eq!(query(at(0)).host.State, MEM_RESERVE);
+        assert_eq!(page_bytes(pages[1])[..8], 0x1122_3344u64.to_le_bytes());
+        assert_eq!(page_bytes(pages[0])[100], 0x5a);
+        // Mapped again elsewhere, one page at a time.
+        assert_eq!(XMemMapPhysicalPages(at(3), 1, pages[1..].as_ptr()), at(3));
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { at(3).cast::<u64>().read() }, 0x1122_3344);
+        assert_eq!(XMemMapPhysicalPages(at(3), 1, std::ptr::null()), at(3));
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A held page the title shows at a second address becomes a view again first: both addresses show one page.
+    #[test]
+    fn a_held_page_shown_twice_is_a_view_again() {
+        let _on = HeldOn::on();
+        let pages = allocate(1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let b = a.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        // SAFETY: mapped read-write (a view).
+        unsafe { a.cast::<u32>().write(0xfeed) };
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(a).host.Type, MEM_PRIVATE);
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { a.cast::<u32>().read() }, 0xfeed, "the view's bytes kept");
+        assert_eq!(XMemMapPhysicalPages(b, 1, pages.as_ptr()), b);
+        assert_eq!(query(a).host.Type, MEM_MAPPED);
+        assert_eq!(query(b).host.Type, MEM_MAPPED);
+        // Moved back once: never taken again.
+        assert_eq!(XMemMapPhysicalPages(b, 1, std::ptr::null()), b);
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(a).host.Type, MEM_MAPPED, "a page that bounced is not promoted again");
+        assert_eq!(XMemMapPhysicalPages(b, 1, pages.as_ptr()), b);
+        // SAFETY: both mapped read-write, the same page.
+        unsafe {
+            assert_eq!(b.cast::<u32>().read(), 0xfeed);
+            b.cast::<u32>().add(1).write(7);
+            assert_eq!(a.cast::<u32>().add(1).read(), 7);
+        }
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    /// DirectStorage writing into a held page moves it back to its section first: the title's address shows the
+    /// write, and the title's own bytes stay.
+    #[test]
+    fn a_write_into_a_held_page_moves_it_back() {
+        let _on = HeldOn::on();
+        let pages = allocate(1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(a).host.Type, MEM_PRIVATE);
+        // SAFETY: mapped read-write.
+        unsafe { a.cast::<u8>().write(9) };
+        assert!(write_physical(&pages, 4096, &[3; 100]));
+        assert_eq!(query(a).host.Type, MEM_MAPPED);
+        // SAFETY: mapped read-write.
+        unsafe {
+            assert_eq!(a.cast::<u8>().read(), 9);
+            assert_eq!(a.cast::<u8>().add(4096 + 99).read(), 3);
+        }
+        // A window held keeps the page from being taken again.
+        let window = page_window(&pages, 0, 16).expect("a window");
+        assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        assert_eq!(query(a).host.Type, MEM_MAPPED);
+        drop(window);
+        assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    /// A thread writing a held page without pause while the page moves back to its section (a write into it from
+    /// another thread) loses no write: it waits out the move in the handler and goes on.
+    #[test]
+    fn writes_go_on_while_a_held_page_moves() {
+        let _on = HeldOn::on();
+        let pages = allocate(1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(a).host.Type, MEM_PRIVATE);
+        let at = a as usize;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    // SAFETY: mapped read-write the whole time (private, then the section's view).
+                    unsafe { std::ptr::write_volatile((at + 8) as *mut u64, n) };
+                }
+                n
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(write_physical(&pages, 8192, &[1; 64]));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        stop.store(true, Ordering::Relaxed);
+        let last = writer.join().unwrap();
+        assert_eq!(query(a).host.Type, MEM_MAPPED);
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { std::ptr::read_volatile((at + 8) as *const u64) }, last);
+        assert_eq!(page_bytes(pages[0])[8..16], last.to_le_bytes());
+        assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    /// A thread writing a view without pause while it is promoted to write-watched memory loses no write.
+    #[test]
+    fn writes_go_on_while_a_view_is_promoted() {
+        let _on = HeldOn::on();
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        let at = a as usize;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    // SAFETY: mapped read-write the whole time (the view, then private memory).
+                    unsafe { std::ptr::write_volatile((at + PAGE + 16) as *mut u64, n) };
+                }
+                n
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        watched::promote_due(std::time::Duration::ZERO);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        stop.store(true, Ordering::Relaxed);
+        let last = writer.join().unwrap();
+        assert_eq!(query(a).host.Type, MEM_PRIVATE);
+        assert!(write_watched(a, 2 * PAGE));
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { std::ptr::read_volatile((at + PAGE + 16) as *const u64) }, last);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(page_bytes(pages[1])[16..24], last.to_le_bytes());
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// Pages the kernel is told to write into are never promoted, and a held run there goes back to its section
+    /// with its bytes before the kernel writes.
+    #[test]
+    fn kernel_targets_are_never_held() {
+        let _on = HeldOn::on();
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let b = a.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        assert_eq!(XMemMapPhysicalPages(b, 1, pages[1..].as_ptr()), b);
+        kernel_target(a as usize + 100, 10);
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(a).host.Type, MEM_MAPPED, "a kernel target stays a view");
+        assert_eq!(query(b).host.Type, MEM_PRIVATE);
+        // SAFETY: mapped read-write.
+        unsafe { b.cast::<u64>().write(0xabcd) };
+        kernel_target(b as usize + PAGE - 1, 1);
+        assert_eq!(query(b).host.Type, MEM_MAPPED, "a held run a kernel write targets goes back first");
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { b.cast::<u64>().read() }, 0xabcd);
+        assert_eq!(page_bytes(pages[1])[..8], 0xabcdu64.to_le_bytes());
+        watched::forget_kernel_targets(a as usize, 2 * PAGE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A range the GPU side cannot watch because held runs are in it gets them back as views, with their bytes,
+    /// and they are not taken again.
+    #[test]
+    fn runs_the_gpu_side_cannot_watch_go_back_for_good() {
+        let _on = HeldOn::on();
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(a).host.Type, MEM_PRIVATE);
+        // SAFETY: mapped read-write.
+        unsafe { a.cast::<u64>().write(0x7171) };
+        assert!(watched::give_back_in(a as usize - PAGE, a as usize + PAGE));
+        watched::give_back_asked();
+        assert_eq!(query(a).host.Type, MEM_MAPPED);
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { a.cast::<u64>().read() }, 0x7171);
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(a).host.Type, MEM_MAPPED, "not taken again");
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(page_bytes(pages[0])[..8], 0x7171u64.to_le_bytes());
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A thread reading a run while it is promoted never sees the new memory's zeros (play-1203-175146: null
+    /// pointers read in three title threads at once): in the moment the new memory is there and its bytes are not,
+    /// a read waits for the move instead of reading.
+    #[test]
+    fn reads_during_a_promotion_never_see_zeros() {
+        let _on = HeldOn::on();
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        // SAFETY: mapped read-write.
+        unsafe { a.cast::<u64>().add(PAGE / 8 + 3).write(0x5a5a) };
+        let (tx, rx) = std::sync::mpsc::channel::<u64>();
+        let reader = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let keep = reader.clone();
+        *watched::TEST_GAP.lock().unwrap() = Some(Box::new(move |base: usize| {
+            let read = std::thread::spawn(move || {
+                // SAFETY: the run being promoted; a fault waits for the move.
+                let v = unsafe { std::ptr::read_volatile((base as *const u64).add(PAGE / 8 + 3)) };
+                let _ = tx.send(v);
+            });
+            // What it reads now is what any title thread would.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            *keep.lock().unwrap() = Some(read);
+        }));
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(a).host.Type, MEM_PRIVATE, "promoted");
+        let seen = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the read finished");
+        assert_eq!(seen, 0x5a5a, "read during the promotion");
+        reader.lock().unwrap().take().unwrap().join().unwrap();
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A GPU-side asking that fails on a run in the middle of its promotion is told to ask again, never that nothing
+    /// is held there (it then copied the range whole for good: play-1203-175824, 1.4 fps).
+    #[test]
+    fn an_asking_in_the_middle_of_a_move_is_asked_again() {
+        let _on = HeldOn::on();
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        let told = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let keep = told.clone();
+        *watched::TEST_GAP.lock().unwrap() = Some(Box::new(move |base: usize| {
+            // (On another thread, as the GPU side's: the moving lock is free.)
+            let again = std::thread::spawn(move || watched::give_back_in(base - PAGE, base + PAGE)).join().unwrap();
+            keep.store(again, std::sync::atomic::Ordering::Relaxed);
+        }));
+        watched::promote_due(std::time::Duration::ZERO);
+        assert!(told.load(std::sync::atomic::Ordering::Relaxed), "asked again");
+        assert_eq!(query(a).host.Type, MEM_PRIVATE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// The title's own `VirtualFree` over a held run finds a view, as it would have: a decommit or a split there
+    /// fails and the bytes stay.
+    #[test]
+    fn the_titles_virtual_free_never_throws_held_bytes_away() {
+        let _on = HeldOn::on();
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        watched::promote_due(std::time::Duration::ZERO);
+        assert_eq!(query(a).host.Type, MEM_PRIVATE);
+        // SAFETY: mapped read-write.
+        unsafe { a.cast::<u64>().add(PAGE / 8).write(0x5151) };
+        const MEM_DECOMMIT: u32 = 0x4000;
+        title_virtual_free(a.wrapping_byte_add(PAGE), PAGE, MEM_DECOMMIT);
+        title_virtual_free(a, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+        assert_eq!(query(a).host.Type, MEM_MAPPED, "a view again, which the calls cannot change");
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { a.cast::<u64>().add(PAGE / 8).read() }, 0x5151);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(page_bytes(pages[1])[..8], 0x5151u64.to_le_bytes());
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
     /// `n` pages of one new allocation.
     fn allocate(n: usize) -> Vec<usize> {
         let (mut pages, mut given) = (vec![0; n], n);
@@ -2989,6 +3549,8 @@ mod tests {
     /// The bytes of one page, through a view of our own.
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = page_table().pages.get(&page).cloned().expect("known page");
+        // A page held as write-watched memory has its bytes there, as any reader of the section finds ([`watched`]).
+        watched::to_section(&[(slice.clone(), 1)]);
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
     }
 

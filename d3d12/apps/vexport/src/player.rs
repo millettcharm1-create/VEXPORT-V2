@@ -567,15 +567,14 @@ pub fn install(base: usize, size: usize) {
     let file = std::env::var_os("VEXPORT_PLAYER_PATHS")
         .map(PathBuf::from)
         .unwrap_or_else(|| out_dir().join("paths.txt"));
-    match std::fs::read_to_string(&file) {
-        Ok(text) => match Known::parse(&text, size) {
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        match Known::parse(&text, size) {
             Ok(k) => {
                 eprintln!("Vexport: player paths: {} group(s) from {}", k.groups.len(), file.display());
                 set_known(k);
             }
             Err(e) => eprintln!("Vexport: player paths in {} not used: {e}", file.display()),
-        },
-        Err(_) => {}
+        }
     }
     vexport_menu::knobs::provide_player(vexport_menu::knobs::PlayerHook {
         ready,

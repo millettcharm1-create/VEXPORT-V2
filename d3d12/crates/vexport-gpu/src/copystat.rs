@@ -403,6 +403,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            #[cfg(windows)]
+            crate::allocsites::made(at, layout.size());
         }
         at
     }
@@ -413,6 +415,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            #[cfg(windows)]
+            crate::allocsites::made(at, layout.size());
         }
         at
     }
@@ -420,6 +424,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
         own(layout.size(), false);
         big(at, layout.size(), false);
+        #[cfg(windows)]
+        crate::allocsites::gone(at);
         // SAFETY: the caller's contract, passed on.
         unsafe { INNER.dealloc(at, layout) };
     }
@@ -432,6 +438,11 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             own(size, true);
             big(at, layout.size(), false);
             big(moved, size, true);
+            #[cfg(windows)]
+            {
+                crate::allocsites::gone(at);
+                crate::allocsites::made(moved, size);
+            }
         }
         moved
     }
@@ -543,6 +554,20 @@ fn memory_map() -> bool {
     *ON.get_or_init(|| std::env::var_os("VEXPORT_MEMORY_MAP").is_none_or(|v| v != "0"))
 }
 
+/// With how many memory lines the map is walked once: every sixth by
+/// default (about every 3 minutes); `VEXPORT_MEMORY_MAP_EVERY=1` walks it
+/// with every line (about every 30 s), for runs that end before the sixth.
+fn memory_map_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VEXPORT_MEMORY_MAP_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(6)
+    })
+}
+
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
@@ -578,7 +603,7 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// shortcut: the walk takes about 0.6 s on a thread of its own, and a
 /// query of a region of gigabytes holds up other threads' memory calls
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
-/// sixth memory line only.
+/// sixth memory line only unless `VEXPORT_MEMORY_MAP_EVERY` says otherwise.
 fn log_memory_map() {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
@@ -682,6 +707,9 @@ fn log_memory_map() {
         .filter(|&k| committed[k] > 0)
         .map(|k| format!("{} {} MB ({} MB in memory)", KINDS[k], committed[k] >> 20, present[k] >> 20))
         .collect();
+    // For the driver's estimate on every memory line after this walk ([`log_driver_estimate`]).
+    TITLE_HEAPS.store(committed[0], Relaxed);
+    TITLE_HEAPS_WALKS.fetch_add(1, Relaxed);
     tracing::info!(
         "memory map ({} regions, {} ms): {}",
         regions.len(),
@@ -700,6 +728,7 @@ fn log_memory_map() {
             by_allocation.entry(r.0).or_insert((k, 0)).1 += r.2 as u64;
         }
     }
+    log_write_combined_where(&regions, &by_allocation, kind);
     let mut groups: HashMap<(usize, usize), (u64, u64)> = HashMap::new();
     for (base, &(k, bytes)) in &by_allocation {
         let group = groups.entry((k, whole.get(base).copied().unwrap_or(0))).or_default();
@@ -725,6 +754,195 @@ fn log_memory_map() {
         biggest.len(),
         groups.len(),
         biggest.join("; ")
+    );
+    // Who made those of the trace's threshold and more (`crate::bigalloc`, `VEXPORT_BIG_ALLOC_TRACE`): the
+    // first frame outside the system's allocation path, who called it and the thread, grouped by size and owner.
+    if let Some(min) = crate::bigalloc::threshold() {
+        let big: Vec<(usize, u64)> = by_allocation
+            .iter()
+            .filter(|(base, _)| whole.get(base).copied().unwrap_or(0) >= min)
+            .map(|(&base, &(_, bytes))| (base, bytes))
+            .collect();
+        let asked: Vec<(usize, usize)> = big.iter().map(|b| (b.0, whole.get(&b.0).copied().unwrap_or(0))).collect();
+        let mut owners = crate::bigalloc::owners(&asked);
+        let list: Vec<(usize, u64, Option<crate::bigalloc::Owner>)> = big
+            .iter()
+            .map(|&(base, bytes)| (whole.get(&base).copied().unwrap_or(0), bytes, owners.remove(&base)))
+            .collect();
+        let lines = crate::bigalloc::group_owners(&list);
+        tracing::info!(
+            "memory map, owners of the {} private allocations of {} MB and more ({} traced since the start): {}",
+            list.len(),
+            min >> 20,
+            crate::bigalloc::traced().0,
+            if lines.is_empty() { "none".to_string() } else { lines.join("; ") }
+        );
+    }
+}
+
+/// Of the private write-combined allocations the walk found (`by_allocation` kind 5), how many bytes lie in the
+/// card's memory and how many in the PC's ([`crate::wcwhere`]): the driver maps both the same way (private,
+/// read-write write-combined, and in the working set as `QueryWorkingSetEx` sees it), so the walk's "in memory" counts
+/// the card's as the PC's. Measured on the RTX 5070 Ti (driver 621.24, `wcwhere` test): UPLOAD, CUSTOM L0
+/// write-combine and GPU_UPLOAD buffers the driver put in the card read a 4 KiB page in 67-73 µs, those in the PC's
+/// memory in 10-13 µs. One resident page of each allocation is read (up to four looked at); an allocation with none
+/// resident, or whose pages cannot be read, is "not told". Takes about 0.1 ms an allocation, on the walk's thread.
+fn log_write_combined_where(
+    regions: &[(usize, usize, usize, bool, u32, u32)],
+    by_allocation: &HashMap<usize, (usize, u64)>,
+    kind: impl Fn(&(usize, usize, usize, bool, u32, u32)) -> usize,
+) {
+    let started = std::time::Instant::now();
+    // Each write-combined allocation's first committed region.
+    let mut first: HashMap<usize, (usize, usize)> = HashMap::new();
+    for r in regions.iter().filter(|r| r.3 && kind(r) == 5) {
+        first.entry(r.0).or_insert((r.1, r.2));
+    }
+    // Bytes and allocations: the card's, the PC's, not told.
+    let mut bytes = [0u64; 3];
+    let mut count = [0u64; 3];
+    let mut slowest_pc = 0u64;
+    let mut fastest_card = u64::MAX;
+    for (base, &(k, committed)) in by_allocation {
+        if k != 5 {
+            continue;
+        }
+        let Some(&(start, size)) = first.get(base) else { continue };
+        let page = |i: usize| (start + size / 4 * i) & !(crate::wcwhere::PROBE - 1);
+        let ns = (0..4)
+            .map(page)
+            .filter(|&p| p + crate::wcwhere::PROBE <= start + size && crate::wcwhere::resident(p))
+            .find_map(crate::wcwhere::read_ns);
+        let at = match ns {
+            Some(ns) if crate::wcwhere::on_card(ns) => {
+                fastest_card = fastest_card.min(ns);
+                0
+            }
+            Some(ns) => {
+                slowest_pc = slowest_pc.max(ns);
+                1
+            }
+            None => 2,
+        };
+        bytes[at] += committed;
+        count[at] += 1;
+    }
+    if count.iter().sum::<u64>() == 0 {
+        return;
+    }
+    let us = |ns: u64| if ns == 0 || ns == u64::MAX { "-".to_string() } else { format!("{:.0}", ns as f64 / 1e3) };
+    tracing::info!(
+        "memory map, write-combined private allocations by where they lie (crate::wcwhere: a 4 KiB read over {} µs is          the card's through the BAR): the card's {} MB in {} (fastest read {} µs), the PC's {} MB in {} (slowest read {}          µs), not told {} MB in {}; {} ms. The card's are counted in private bytes and as in memory above, but are not          the PC's RAM",
+        crate::wcwhere::CARD_NS / 1000,
+        bytes[0] >> 20,
+        count[0],
+        us(fastest_card),
+        bytes[1] >> 20,
+        count[1],
+        us(slowest_pc),
+        bytes[2] >> 20,
+        count[2],
+        started.elapsed().as_millis()
+    );
+    WC_ON_CARD.store(bytes[0], Relaxed);
+}
+
+/// The private write-combined bytes the last walk found in the card's memory ([`log_write_combined_where`]).
+static WC_ON_CARD: AtomicU64 = AtomicU64::new(0);
+
+/// The title's own private memory (its heaps at console addresses) as the last walk of the map found it
+/// ([`log_memory_map`]), and how many walks there were: the estimate of what the driver holds takes it out of the
+/// process's private bytes.
+static TITLE_HEAPS: AtomicU64 = AtomicU64::new(0);
+static TITLE_HEAPS_WALKS: AtomicU64 = AtomicU64::new(0);
+
+/// What of the process's private memory nothing the runtime counts explains, after the counts it has:
+/// `private - title heaps - our own allocations - what the device holds in the PC's memory`, the rest being mostly
+/// the driver's own (its pipelines, command allocators and lists, descriptor heaps, its shader compiler's memory,
+/// the graphics runtime's heaps), with what else is not counted (stacks, the C runtime's and other libraries'
+/// heaps, our own VirtualAlloc'd blocks: snapshot buffers and the like).
+///
+/// Why: on the 32 GB test PC (RTX 5070 Ti, 2026-12-01) the process reached 29-30 GB private and some 10 GB were not
+/// explained by any line, beside ~1,700 host lists and ~4,800-5,000 host pipelines; this puts a number on it at every
+/// line, with the counts that may stand for it (host lists, spare preludes, pipelines made ahead), so a run with
+/// `VEXPORT_HOST_LIST_CAP` or `VEXPORT_PIPELINES_AHEAD_LET_GO` shows what they save.
+///
+/// What it rests on, not measured yet: that upload and read-back heaps (the census's "PC's memory shared with the
+/// card") are committed to the process, and that memory in the card the CPU maps and the card's own are not. If
+/// the first is wrong the estimate is that much too low; the line gives each part so it can be taken apart. Until
+/// the first walk of the map (every sixth memory line; `VEXPORT_MEMORY_MAP_EVERY=1`: every line) the title's heaps
+/// are not known and the line says so.
+fn log_driver_estimate(private: u64) {
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
+    let walks = TITLE_HEAPS_WALKS.load(Relaxed);
+    let title = TITLE_HEAPS.load(Relaxed);
+    let own: u64 = (0..4).map(owned).fold(0u64, u64::wrapping_add);
+    let device = crate::census::alive_by_place();
+    let counted = title.saturating_add(own).saturating_add(device[2]);
+    let lists = crate::host::ALIVE[0].load(Relaxed);
+    let [idle, closed, cap_let_go] = crate::list::pooled();
+    let ahead = crate::pipeline::ahead_counts();
+    let estimate = if walks == 0 {
+        "not known before the first walk of the map".to_owned()
+    } else {
+        format!("{:.0} MB", mb(private.saturating_sub(counted).saturating_sub(device[5])))
+    };
+    // Private bytes count card memory the process maps too (`crate::wcwhere`, measured: a 256 MB UPLOAD buffer the
+    // driver put in the card, +256 MB private): what is left once the last walk's card part is out is closer to the
+    // PC's RAM. The device's own upload buffers the driver put in the card (`device[5]`, census) are among that card
+    // part, so here they are taken out once, with it.
+    let on_card = WC_ON_CARD.load(Relaxed);
+    let estimate_pc = if walks == 0 {
+        "not known before the first walk of the map".to_owned()
+    } else {
+        format!("{:.0} MB", mb(private.saturating_sub(counted).saturating_sub(on_card)))
+    };
+    tracing::info!(
+        "memory the driver holds (estimate): {estimate}, of it in the PC's memory {estimate_pc} (without the {:.0} MB of          write-combined allocations the last walk read as the card's, crate::wcwhere) = {:.0} MB private - {:.0} MB the title's heaps (walks of the map: {walks})          - {:.0} MB our own allocations - {:.0} MB the device holds in the PC's memory (census; beside it {:.0} MB of the PC's kind the driver put in the card, {:.0} MB in card memory          the CPU maps, counted in private bytes too, {:.0} MB in the card's own, not private); host lists: {lists} alive, {idle} idle, {closed} closed waiting,          the rest held by title lists or in flight, {} spare preludes, {cap_let_go} let go by VEXPORT_HOST_LIST_CAP since the start;          pipelines made ahead: {} handed to the workers, {} given to the title, {} left out by VEXPORT_PIPELINES_AHEAD_CAP, {} let go          by VEXPORT_PIPELINES_AHEAD_LET_GO, {} waiting for the title",
+        mb(on_card),
+        mb(private),
+        mb(title),
+        mb(own),
+        mb(device[2]),
+        mb(device[5]),
+        mb(device[1]),
+        mb(device[0]),
+        crate::host::spare_preludes(),
+        ahead[0],
+        ahead[1],
+        ahead[3],
+        ahead[4],
+        ahead[5],
+    );
+    log_allocators(lists);
+}
+
+/// The command allocator line, with the memory lines: without `VEXPORT_SHARED_ALLOCATORS` one per host list (and
+/// one per prelude); with it the shared ones (`crate::host::allocators`) alive, pooled, held by lists (recording,
+/// closed or in flight), and made, taken, given back and let go a second since the last line.
+fn log_allocators(lists: u64) {
+    if !crate::host::shared_allocators() {
+        tracing::info!(
+            "command allocators: one of its own per host list ({lists} alive) and per prelude (VEXPORT_SHARED_ALLOCATORS off)"
+        );
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; 4])>> = std::sync::Mutex::new(None);
+    let c = crate::host::allocators::counts();
+    let now = std::time::Instant::now();
+    let since = [c[3], c[4], c[5], c[6]];
+    let rates = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, before) = last.replace((now, since)).unwrap_or((now, [0; 4]));
+        let secs = now.duration_since(at).as_secs_f64();
+        let rate = |i: usize| if secs > 0.0 { (since[i] - before[i]) as f64 / secs } else { 0.0 };
+        [rate(0), rate(1), rate(2), rate(3)]
+    };
+    tracing::info!(
+        "command allocators (VEXPORT_SHARED_ALLOCATORS): {} alive, {} pooled, {} held by lists recording, closed or in flight \
+         ({lists} host lists alive); a second: {:.1} made, {:.1} taken from the pool, {:.1} given back, {:.1} let go; since \
+         the start {} made, {} let go, {} lists sent without one closed empty on one first",
+        c[0], c[1], c[2], rates[0], rates[1], rates[2], rates[3], c[3], c[6], c[7]
     );
 }
 
@@ -756,12 +974,13 @@ fn log_memory() {
     // numbers above and the owners' below.
     crate::census::log();
     // What else holds memory: the map, on a thread of its own, with every
-    // sixth line (and with it what the view heap's slots keep alive, which
+    // sixth line or as `VEXPORT_MEMORY_MAP_EVERY` says (and with it what the view heap's slots keep alive, which
     // asks every slot); and what the shader table and the pipeline library
     // keep.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
+    let every = memory_map_every();
+    if LINES.fetch_add(1, Relaxed) % every == every - 1 && !WALKING.swap(true, Relaxed) {
         let walk = std::thread::Builder::new().name("vexport-memory-map".into()).spawn(|| {
             if memory_map() {
                 log_memory_map();
@@ -774,13 +993,18 @@ fn log_memory() {
         }
     }
     let kept = crate::pipeline::kept();
+    let code = crate::pipeline::code_counts();
+    let containers = crate::pipeline::container_counts();
     tracing::info!(
-        "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
+        "memory kept beside the lines below: {} shader containers {:.0} MB held (VEXPORT_SHADER_CONTAINER_LET_GO: {}          let go and {} read back since the start), {} translations {:.0} MB of DXIL held (VEXPORT_SHADER_CODE_LET_GO:          {} let go and {} taken again from the shader cache since the start); the pipeline library's file {:.0} MB          (its last save wrote {:.0} MB)",
         kept[0],
         mb(kept[1]),
+        containers[0],
+        containers[1],
         kept[2],
         mb(kept[3]),
+        code[0],
+        code[1],
         mb(kept[4]),
         mb(kept[5]),
     );
@@ -832,6 +1056,17 @@ fn log_memory() {
             crate::resource::MADE_AFTER_NO_ROOM.load(Relaxed),
         );
     }
+    // Host texture memory that stands for levels the title has not loaded
+    // (all zero at their last upload); with VEXPORT_TEXTURE_LOADED_LEVELS
+    // the textures it takes have none for them, counted on the tiles line.
+    tracing::info!(
+        "memory, host textures for levels not loaded: {:.0} MB of {} host copies are levels whose title bytes \
+         were all zero at their last upload (VEXPORT_TEXTURE_LOADED_LEVELS leaves such levels without memory: \
+         {:.0} MB now)",
+        mb(crate::resource::UNLOADED[0].load(Relaxed)),
+        crate::resource::UNLOADED[1].load(Relaxed),
+        mb(crate::tiles::STATS[11].load(Relaxed)),
+    );
     let targets = crate::resource::targets_census();
     tracing::info!(
         "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
@@ -888,6 +1123,10 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    // Title memory the card reads where it lies against what is still copied (`VEXPORT_TITLE_ONE_COPY`,
+    // inplace/one_copy.rs): said with or without the switch, so a run off gives the bytes to compare.
+    tracing::info!("memory, {}", crate::inplace::one_copy_line());
+    log_driver_estimate(private);
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VEXPORT_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()
@@ -932,6 +1171,13 @@ fn log_memory() {
         mb(own[3]),
         own[7],
     );
+    #[cfg(windows)]
+    {
+        crate::allocsites::init();
+        if crate::allocsites::on() {
+            tracing::info!("{}", crate::allocsites::text(16));
+        }
+    }
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
@@ -940,8 +1186,8 @@ fn log_memory() {
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
          views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
-         lists were made; twins of depth textures: {:.0} MB; host copies of \
+         made by the host, {} preludes made for them (their pool, VEXPORT_PRELUDE_POOL: {} taken, {} given \
+         back, {} let go), private bytes grew {:.0} MB while lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
          let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
@@ -952,6 +1198,9 @@ fn log_memory() {
         views[5],
         lists[0],
         lists[1],
+        crate::host::PRELUDE_POOL_COUNTS[0].load(Relaxed),
+        crate::host::PRELUDE_POOL_COUNTS[1].load(Relaxed),
+        crate::host::PRELUDE_POOL_COUNTS[2].load(Relaxed),
         lists[2] as i64 as f64 / (1 << 20) as f64,
         mb(census[7]),
         mb(census[8]),
@@ -1258,7 +1507,7 @@ pub(crate) fn log(frames: f64) {
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
-         changed, {:.1} MB hashed, {:.1} MB of them changed, {:.1} changes the guard did not see",
+         changed, {:.1} MB hashed, {:.1} MB of them changed, {:.1} changes the guard did not see{}",
         c[C::Submissions as usize],
         c[C::Copies as usize],
         mb(c[C::CopyBytes as usize]),
@@ -1283,6 +1532,7 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::TexHashed as usize]),
         mb(c[C::TexChanged as usize]),
         c[C::TexHot as usize],
+        crate::texture::hash_why_line(frames),
     );
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \

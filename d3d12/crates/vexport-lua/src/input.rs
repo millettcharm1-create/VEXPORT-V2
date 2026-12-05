@@ -62,6 +62,8 @@ mod host {
     }
 
     impl Keys {
+        // No `Default`: making one reads the window focus.
+        #[allow(clippy::new_without_default)]
         pub fn new() -> Keys {
             Keys { focus: focused() }
         }
@@ -74,6 +76,7 @@ mod host {
     /// Asking XInput about an empty slot is slow: looked at again this often.
     const EMPTY_RECHECK: Duration = Duration::from_secs(1);
 
+    #[derive(Default)]
     pub struct Pads {
         empty_until: [Option<Instant>; 4],
     }
