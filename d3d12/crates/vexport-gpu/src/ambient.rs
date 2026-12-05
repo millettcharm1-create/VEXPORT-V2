@@ -312,6 +312,26 @@ fn floor() -> f32 {
     set
 }
 
+/// The floor ([`floor`]) as at most this many times the light around, the mean of what the visible surfaces send
+/// out (`VEXPORT_AMBIENT_FLOOR_SHARE=<multiple>`, 1 unless given; 0: the fixed floor as before). In daylight the
+/// light around is well above the floor and nothing changes; at night it is far below it, and a fixed fill of 0.4
+/// lit every shade the same grey (the user's night drive of 2026-12-04: flat grey roads, lamps that lit nothing
+/// around them). Read once, when the passes are made.
+fn floor_share() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var("VEXPORT_AMBIENT_FLOOR_SHARE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0);
+        if floor() > 0.0 {
+            tracing::info!(share = v, "the stand-in's floor follows the light around (VEXPORT_AMBIENT_FLOOR_SHARE; 0: fixed)");
+        }
+        v
+    })
+}
+
 /// The most light transparent surfaces and particles get from around them,
 /// as a multiple of the light around (`VEXPORT_AMBIENT_ALPHA=<multiple>`;
 /// unset or 0: what the title has). `VEXPORT_AB=<s>,VEXPORT_AMBIENT_ALPHA`
@@ -594,8 +614,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
-    // At least the floor (`VEXPORT_AMBIENT_FLOOR`), shaded in creases as the rest.
-    found = max(found, float3(1.0, 0.98, 0.94) * lowest * open);
+    // At least the floor (`VEXPORT_AMBIENT_FLOOR`), shaded in creases as the rest; no more than
+    // `FLOOR_SHARE` times the light around (`VEXPORT_AMBIENT_FLOOR_SHARE`), so that it follows day and night:
+    // a fixed fill washed the night grey (no dark shade, lamps without their pools).
+    float floor_here = FLOOR_SHARE > 0.0 ? min(lowest, FLOOR_SHARE * dot(cells[CELLS].rgb, LUMA) * level) : lowest;
+    found = max(found, float3(1.0, 0.98, 0.94) * floor_here * open);
     float3 was = unpack(light[p]);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     // Ported from cocainebunnylaboratories/cblvictoryvi 1bf62e1 (after Belobug/VIctory-Belobug-AMD 81ebb7bd, GPL-3.0).
@@ -642,7 +665,15 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mut root: Option<ID3D12RootSignature> = None;
     let mut resolve_root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n#define MAGENTA_DROP {}\n{SOURCE}", u32::from(crate::toggled!("VEXPORT_AMBIENT_MAGENTA"))), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!(
+                "#define {part}\n#define MAGENTA_DROP {}\n#define FLOOR_SHARE {:.4}\n{SOURCE}",
+                u32::from(crate::toggled!("VEXPORT_AMBIENT_MAGENTA")),
+                floor_share()
+            ),
+            entry,
+            s!("cs_5_1"),
+        )?;
         let root = if matches!(part, "PLACE" | "GATHER" | "RAISE") { &mut resolve_root } else { &mut root };
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
